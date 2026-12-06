@@ -1,64 +1,156 @@
-name: Android APK
+name: Vault 2.0 Android
 
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [vault-2.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-2.0-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
+  test:
+    if: github.ref == 'refs/heads/vault-2.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Projekt entpacken
-        run: unzip -o HipHopVault-v1.5-Vorabversion.zip -d projekt
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: '8.9'
+          cache-disabled: true
 
-      - name: Separate Test-App vorbereiten
-        working-directory: projekt
-        run: |
-          sed -i "s/applicationId 'de.vault.hiphop'/applicationId 'de.vault.hiphop.next'/; s/versionCode 15/versionCode 20/; s/versionName '1.5'/versionName '2.0-preview'/" app/build.gradle
-          sed -i 's/android:label="Hip-Hop Vault"/android:label="Hip-Hop Vault 2.0"/' app/src/main/AndroidManifest.xml
-          grep -q "applicationId 'de.vault.hiphop.next'" app/build.gradle
-      - name: Oberfläche und Suchlogik verbessern
-        working-directory: projekt
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('app/src/main/assets/index.html')
-          s=p.read_text()
-          s=s.replace('</style>', '''
-          body{padding:16px 16px 100px;background:#101010} header{padding:12px 0;border-bottom:1px solid #554522} .album{border:1px solid #34302a} .nav{padding-bottom:18px} .nav button{flex:1;border:0;background:transparent} .cover{border-bottom:1px solid #333} .info button{font-size:13px} #editor{border:1px solid #554522} button.gold{min-height:48px}
-          </style>''')
-          s=s.replace('App geöffnet lassen.','Fortschritt wird gespeichert. Bei Unterbrechung erneut Start / Fortsetzen wählen.')
-          s=s.replace("if(!data||['cover','year','label','tracks'].some(k=>!a[k]&&!data[k]))","if(!data||['cover','year','label','tracks'].some(k=>!a[k]&&!data[k]))")
-          s=s.replace("catch(e){if(source!=='auto')throw e}","catch(e){if(source!=='auto')throw e;result.error=true}")
-          s=s.replace("return ok?result:null","if(!ok&&result.error)throw Error('Datenbank vorübergehend nicht erreichbar');return ok?result:null")
-          s=s.replace("const queue=saved&&saved.source===source?saved.ids.map(id=>albums.find(a=>a.id===id)).filter(Boolean):albums.slice();","const candidates=[];for(const a of albums)if(missing(a)||await pixels(a.cover)<600)candidates.push(a);const queue=saved&&saved.source===source?saved.ids.map(id=>albums.find(a=>a.id===id)).filter(Boolean):candidates;")
-          s=s.replace("let i=0,changed=0,errors=0;","let i=0,changed=0,errors=0;const retry=[];")
-          s=s.replace("errors++;review.push(a.artist","errors++;retry.push(a.id);review.push(a.artist")
-          s=s.replace("if(!paused&&i===queue.length)localStorage.removeItem('batchCheckpoint');","if(retry.length||paused)localStorage.setItem('batchCheckpoint',JSON.stringify({source,ids:[...retry,...queue.slice(i).map(x=>x.id)]}));else localStorage.removeItem('batchCheckpoint');")
-          p.write_text(s)
-          PY
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('app/src/main/assets/index.html')
-          s=p.read_text()
-          Path('/tmp/vault-check.js').write_text(s.split('<script>',1)[1].split('</script>',1)[0])
-          PY
-          node --check /tmp/vault-check.js
-      - name: APK erstellen
-        working-directory: projekt
-        run: gradle assembleDebug
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
 
-      - uses: actions/upload-artifact@v4
+      - name: Enable KVM for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-vault-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Unit tests, lint and debug APK
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - name: Android instrumentation on API 35
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
-          name: HipHopVault-2.0-Test-apk
-          path: projekt/app/build/outputs/apk/debug/*.apk
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim -camera-back none
+          script: gradle --no-daemon :app:connectedDebugAndroidTest
+
+      - name: Require unit and device tests to have run
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for directory in ("app/build/test-results/testDebugUnitTest", "app/build/outputs/androidTest-results/connected"):
+              cases = []
+              for report in Path(directory).rglob("TEST-*.xml"):
+                  cases += ET.parse(report).getroot().findall(".//testcase")
+              count = sum(case.find("skipped") is None for case in cases)
+              if count == 0:
+                  raise SystemExit(f"No executed tests in {directory}")
+              print(f"{count} executed tests in {directory}")
+          PY
+
+      - name: Preserve test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HipHopVault-2.0-test-results
+          if-no-files-found: warn
+          path: |
+            app/build/test-results/
+            app/build/outputs/androidTest-results/
+            app/build/reports/lint-results-debug.html
+
+      - name: Upload APK for testing only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HipHopVault-2.0-debug-for-testing-only
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  sign:
+    if: github.ref == 'refs/heads/vault-2.0'
+    needs: test
+    environment: vault-2.0-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Build and verify signed APK when configured
+        id: release
+        env:
+          VAULT_KEYSTORE_BASE64: ${{ secrets.VAULT_KEYSTORE_BASE64 }}
+          VAULT_KEYSTORE_PASSWORD: ${{ secrets.VAULT_KEYSTORE_PASSWORD }}
+          VAULT_KEY_ALIAS: ${{ secrets.VAULT_KEY_ALIAS }}
+          VAULT_KEY_PASSWORD: ${{ secrets.VAULT_KEY_PASSWORD }}
+          VAULT_KEYSTORE_TYPE: ${{ secrets.VAULT_KEYSTORE_TYPE }}
+        shell: bash
+        run: |
+          if [[ -z "$VAULT_KEYSTORE_BASE64$VAULT_KEYSTORE_PASSWORD$VAULT_KEY_ALIAS$VAULT_KEY_PASSWORD$VAULT_KEYSTORE_TYPE" ]]; then
+            echo "Release signing not configured. Only test APKs are available." >> "$GITHUB_STEP_SUMMARY"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          : "${VAULT_KEYSTORE_BASE64:?Missing signing secret VAULT_KEYSTORE_BASE64}"
+          : "${VAULT_KEYSTORE_PASSWORD:?Missing signing secret VAULT_KEYSTORE_PASSWORD}"
+          : "${VAULT_KEY_ALIAS:?Missing signing secret VAULT_KEY_ALIAS}"
+          : "${VAULT_KEY_PASSWORD:?Missing signing secret VAULT_KEY_PASSWORD}"
+          umask 077
+          VAULT_KEYSTORE_PATH="$(mktemp "$RUNNER_TEMP/vault.XXXXXX")"
+          export VAULT_KEYSTORE_PATH
+          trap 'rm -f -- "$VAULT_KEYSTORE_PATH"' EXIT
+          printf '%s' "$VAULT_KEYSTORE_BASE64" | base64 --decode > "$VAULT_KEYSTORE_PATH"
+          unset VAULT_KEYSTORE_BASE64
+          gradle --no-daemon :app:assembleRelease
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep -F "package: name='de.vault.hiphop.vault20'"
+          mkdir -p dist
+          cp "$APK" dist/HipHopVault-2.0.apk
+          (cd dist && sha256sum HipHopVault-2.0.apk > SHA256SUMS)
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK (no public release)
+        if: steps.release.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HipHopVault-2.0-signed
+          if-no-files-found: error
+          path: |
+            dist/HipHopVault-2.0.apk
+            dist/SHA256SUMS

@@ -1,0 +1,346 @@
+package de.vault.hiphop.next;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteConstraintException;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public final class VaultStore {
+    private static volatile Database singleton;
+    private static final String[] FIELDS = {"artist","title","year","label","format","tracks","cover",
+            "condition","pressing","price","value","notes","wish","favorite","source","coverSource",
+            "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
+    private static final String[] ENRICH = {"year","label","format","tracks","source",
+            "providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
+    private static final int MAX_ALBUM_CHARS = 1_500_000;
+    private final Database database;
+
+    public VaultStore(Context context) {
+        if (singleton == null) synchronized (VaultStore.class) {
+            if (singleton == null) singleton = new Database(context.getApplicationContext(), "vault20.db");
+        }
+        database = singleton;
+    }
+
+    VaultStore(Context context, String databaseName) { database = new Database(context, databaseName); }
+    void closeForTest() { database.close(); }
+
+    private static final class Database extends SQLiteOpenHelper {
+        Database(Context context, String name) { super(context, name, null, 1); setWriteAheadLoggingEnabled(true); }
+
+        @Override public void onCreate(SQLiteDatabase db) {
+            db.execSQL("CREATE TABLE albums(id INTEGER PRIMARY KEY AUTOINCREMENT, album_key TEXT NOT NULL," +
+                    " edition_key TEXT NOT NULL UNIQUE, json TEXT NOT NULL)");
+            db.execSQL("CREATE INDEX album_identity ON albums(album_key)");
+            db.execSQL("CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, album_id INTEGER," +
+                    " artist TEXT NOT NULL, title TEXT NOT NULL, active_key TEXT UNIQUE," +
+                    " status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''," +
+                    " partial TEXT, updated INTEGER NOT NULL)");
+        }
+
+        @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            throw new IllegalStateException("Fehlende Datenbankmigration " + oldVersion);
+        }
+    }
+
+    public List<JSONObject> albums() {
+        var list = new ArrayList<JSONObject>();
+        try (Cursor c = database.getReadableDatabase().rawQuery("SELECT id,json FROM albums ORDER BY id DESC", null)) {
+            while (c.moveToNext()) list.add(album(c));
+        }
+        return list;
+    }
+
+    private static JSONObject album(Cursor c) {
+        JSONObject data = parse(c.getString(1));
+        put(data, "id", c.getLong(0));
+        return data;
+    }
+
+    JSONObject album(long id) { return readAlbum(database.getReadableDatabase(),id); }
+
+    private static JSONObject readAlbum(SQLiteDatabase db, long id) {
+        try (Cursor c = db.rawQuery("SELECT id,json FROM albums WHERE id=?", args(id))) {
+            return c.moveToFirst() ? album(c) : null;
+        }
+    }
+
+    public long save(JSONObject candidate) {
+        SQLiteDatabase db = database.getWritableDatabase();
+        long id = candidate.optLong("id",0);
+        db.beginTransaction();
+        try {
+            JSONObject merged = id > 0 ? readAlbum(db,id) : new JSONObject();
+            if (merged==null) throw new IllegalArgumentException("Dieses Album wurde bereits entfernt.");
+            if(candidate.has("cover") && !candidate.optString("cover","").equals(merged.optString("cover",""))) {
+                merged.remove("coverPixels"); merged.remove("coverSource"); merged.remove("providerLink");
+            }
+            for(String key: FIELDS) if(candidate.has(key)) {
+                if(candidate.isNull(key)) merged.remove(key); else put(merged,key,candidate.opt(key));
+            }
+            long saved = writeAlbum(db,merged,id);
+            db.setTransactionSuccessful();
+            return saved;
+        } catch (SQLiteConstraintException e) {
+            throw new IllegalArgumentException("Dieses Album ist in dieser Ausgabe schon gespeichert.");
+        } finally { db.endTransaction(); }
+    }
+
+    private static long writeAlbum(SQLiteDatabase db, JSONObject input, long id) {
+        JSONObject clean = cleaned(input);
+        ContentValues values = new ContentValues();
+        String artist = clean.optString("artist"), title = clean.optString("title");
+        values.put("album_key", Identity.albumKey(artist, title));
+        values.put("edition_key", Identity.editionKey(artist,title,clean.optString("format"),
+                clean.optString("pressing"),clean.optBoolean("wish")));
+        values.put("json", clean.toString());
+        if (id == 0) return db.insertOrThrow("albums", null, values);
+        if (db.update("albums",values,"id=?",args(id)) != 1)
+            throw new IllegalArgumentException("Dieses Album wurde bereits entfernt.");
+        return id;
+    }
+
+    private static JSONObject cleaned(JSONObject input) {
+        JSONObject clean = new JSONObject();
+        for (String key : FIELDS) {
+            Object value = input.opt(key);
+            if (value == null || value == JSONObject.NULL) continue;
+            if ("wish".equals(key) || "favorite".equals(key) || "discogsAuthRequired".equals(key)) {
+                if (value instanceof Boolean) put(clean,key,value);
+            } else if ("tracks".equals(key) && value instanceof JSONArray) {
+                JSONArray tracks = new JSONArray();
+                JSONArray original = (JSONArray) value;
+                for (int i=0; i<Math.min(500,original.length()); i++)
+                    if (original.opt(i) instanceof String) tracks.put(original.optString(i));
+                put(clean,key,tracks);
+            } else if (value instanceof String || value instanceof Number) {
+                String s = value.toString().trim();
+                if (key.equals("cover")) {
+                    if (!(s.startsWith("https://") || s.startsWith("data:image/jpeg;base64,") ||
+                          s.startsWith("data:image/png;base64,") || s.startsWith("data:image/webp;base64,"))) continue;
+                } else if ((key.equals("providerLink") || key.endsWith("Url")) && !s.startsWith("https://")) {
+                    continue;
+                } else if (s.length() > ("artist".equals(key) || "title".equals(key) ? 250 : 40_000)) {
+                    throw new IllegalArgumentException("Ein Albumfeld ist zu lang.");
+                }
+                put(clean,key,value instanceof Number ? value : s);
+            }
+        }
+        requireIdentity(clean.optString("artist"),clean.optString("title"));
+        if (clean.toString().length() > MAX_ALBUM_CHARS) throw new IllegalArgumentException("Album oder Cover ist zu groß.");
+        return clean;
+    }
+
+    static void requireIdentity(String artist, String title) {
+        if (artist.length()>250 || title.length()>250 || Identity.normalize(artist).isEmpty() ||
+                Identity.normalize(title).isEmpty()) throw new IllegalArgumentException("Bitte Künstler und Albumtitel angeben (max. 250 Zeichen).");
+    }
+
+    public void delete(long id) { database.getWritableDatabase().delete("albums","id=?",args(id)); }
+
+    public String exportJson() {
+        JSONArray array = new JSONArray();
+        for (JSONObject album : albums()) array.put(album);
+        JSONObject document = new JSONObject();
+        put(document,"version",2); put(document,"albums",array);
+        return document.toString();
+    }
+
+    public JSONObject importJson(String text) {
+        JSONArray input;
+        try {
+            JSONTokener parser = new JSONTokener(text);
+            Object data = parser.nextValue();
+            if (parser.nextClean() != 0) throw new JSONException("Trailing content");
+            input = data instanceof JSONObject ? ((JSONObject) data).getJSONArray("albums") : (JSONArray) data;
+            if (input == null || input.length()>100_000) throw new JSONException("Invalid size");
+        } catch (JSONException | ClassCastException e) {
+            throw new IllegalArgumentException("Keine gültige Vault-Sicherungsdatei.");
+        }
+        int added=0, duplicates=0, invalid=0;
+        SQLiteDatabase db = database.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (int i=0;i<input.length();i++) {
+                JSONObject row = input.optJSONObject(i);
+                if (row==null) { invalid++; continue; }
+                try { writeAlbum(db,row,0); added++; }
+                catch (SQLiteConstraintException e) { duplicates++; }
+                catch (IllegalArgumentException e) { invalid++; }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        JSONObject outcome = new JSONObject();
+        put(outcome,"added",added); put(outcome,"duplicates",duplicates); put(outcome,"invalid",invalid);
+        return outcome;
+    }
+
+    static boolean missing(JSONObject a, String field) {
+        Object v = a.opt(field);
+        if (v == null || v == JSONObject.NULL) return true;
+        if (v instanceof JSONArray) return ((JSONArray)v).length()==0;
+        return v.toString().trim().isEmpty();
+    }
+
+    public List<JSONObject> jobs() { return readJobs("WHERE id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 200) ORDER BY id DESC"); }
+    List<JSONObject> unfinished() { return readJobs("WHERE active_key IS NOT NULL ORDER BY id"); }
+
+    private List<JSONObject> readJobs(String clause) {
+        var list = new ArrayList<JSONObject>();
+        try (Cursor c = database.getReadableDatabase().rawQuery(
+                "SELECT id,album_id,artist,title,status,attempts,message FROM jobs " + clause,null)) {
+            while (c.moveToNext()) list.add(job(c));
+        }
+        return list;
+    }
+
+    JSONObject readJob(long id) {
+        try (Cursor c = database.getReadableDatabase().rawQuery(
+                "SELECT id,album_id,artist,title,status,attempts,message FROM jobs WHERE id=?",args(id))) {
+            return c.moveToFirst()?job(c):null;
+        }
+    }
+
+    private static JSONObject job(Cursor c) {
+        JSONObject j = new JSONObject();
+        put(j,"id",c.getLong(0)); put(j,"albumId",c.getLong(1)); put(j,"artist",c.getString(2)); put(j,"title",c.getString(3));
+        put(j,"status",c.getString(4)); put(j,"attempts",c.getInt(5)); put(j,"message",c.getString(6));
+        return j;
+    }
+
+    private static String jobKey(long albumId,String artist,String title) {
+        return albumId > 0 ? "enrich:" + albumId : "add:" + Identity.albumKey(artist,title);
+    }
+
+    long queue(long albumId,String artist,String title) {
+        requireIdentity(artist,title);
+        String activeKey = jobKey(albumId,artist,title);
+        SQLiteDatabase db = database.getWritableDatabase();
+        ContentValues v = new ContentValues();
+        if(albumId>0) v.put("album_id",albumId);
+        v.put("artist",artist.trim()); v.put("title",title.trim()); v.put("active_key",activeKey);
+        v.put("status","pending"); v.put("updated",System.currentTimeMillis());
+        db.beginTransaction();
+        try {
+            long id = db.insertWithOnConflict("jobs",null,v,SQLiteDatabase.CONFLICT_IGNORE);
+            if (id < 0) try (Cursor c = db.rawQuery("SELECT id FROM jobs WHERE active_key=?",new String[]{activeKey})) {
+                if (!c.moveToFirst()) throw new IllegalStateException("Auftrag konnte nicht gespeichert werden.");
+                id=c.getLong(0);
+            }
+            db.setTransactionSuccessful();
+            return id;
+        } finally { db.endTransaction(); }
+    }
+
+    boolean begin(long id) {
+        try (android.database.sqlite.SQLiteStatement statement = database.getWritableDatabase().compileStatement(
+                "UPDATE jobs SET status='running', attempts=attempts+1, updated=? WHERE active_key IS NOT NULL AND id=?")) {
+            statement.bindLong(1,System.currentTimeMillis());
+            statement.bindLong(2,id);
+            return statement.executeUpdateDelete()>0;
+        }
+    }
+
+    void state(long id,String status,String message,boolean terminal) {
+        state(database.getWritableDatabase(),id,status,message,terminal);
+    }
+
+    private static void state(SQLiteDatabase db,long id,String status,String message,boolean terminal) {
+        ContentValues v=new ContentValues();
+        v.put("status",status); v.put("message",message); v.put("updated",System.currentTimeMillis());
+        if (terminal) { v.putNull("active_key"); v.putNull("partial"); }
+        db.update("jobs",v,"id=? AND active_key IS NOT NULL",args(id));
+    }
+
+    boolean existsForAdd(String artist,String title) {
+        return existsForAdd(database.getReadableDatabase(),artist,title);
+    }
+    private static boolean existsForAdd(SQLiteDatabase db,String artist,String title) {
+        try (Cursor c=db.rawQuery("SELECT 1 FROM albums WHERE album_key=? LIMIT 1",new String[]{Identity.albumKey(artist,title)})) {
+            return c.moveToFirst();
+        }
+    }
+
+    JSONObject partial(long id) {
+        try(Cursor c=database.getReadableDatabase().rawQuery("SELECT partial FROM jobs WHERE id=?",args(id))) {
+            return c.moveToFirst()&&!c.isNull(0)?parse(c.getString(0)):null;
+        }
+    }
+
+    void finish(JSONObject job, JSONObject data, boolean retry) {
+        long id=job.optLong("id"), albumId=job.optLong("albumId");
+        String artist=job.optString("artist"), title=job.optString("title");
+        SQLiteDatabase db=database.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (albumId==0 && existsForAdd(db,artist,title)) {
+                state(db,id,"duplicate","Dieses Album ist bereits in deiner Sammlung.",true);
+            } else if (albumId>0 && readAlbum(db,albumId)==null) {
+                state(db,id,"complete","Album wurde aus Vault 2.0 entfernt.",true);
+            } else if (data==null) {
+                state(db,id,"not_found","Kein eindeutiger Treffer. Künstler und Titel prüfen.",true);
+            } else {
+                JSONObject current=albumId>0?readAlbum(db,albumId):new JSONObject();
+                if (albumId>0 && !Identity.albumKey(artist,title).equals(
+                        Identity.albumKey(current.optString("artist"),current.optString("title")))) {
+                    state(db,id,"complete","Album wurde während der Suche bearbeitet.",true);
+                } else {
+                    if (albumId==0) { put(current,"artist",artist); put(current,"title",title); }
+                    for (String f:ENRICH) if(missing(current,f)&&!missing(data,f)) put(current,f,data.opt(f));
+                    if (!missing(data,"cover") && (missing(current,"cover") ||
+                            (!current.optString("cover").startsWith("data:") && current.optInt("coverPixels")>0 &&
+                                    data.optInt("coverPixels")>current.optInt("coverPixels")))) {
+                        for (String key : new String[]{"cover","coverPixels","coverSource"})
+                            if (data.has(key)) put(current,key,data.opt(key)); else current.remove(key);
+                        if (!missing(data,"providerLink")) put(current,"providerLink",data.opt("providerLink")); else current.remove("providerLink");
+                    }
+                    if (albumId==0 && retry) {
+                        // Save partial metadata privately until this job can atomically create the album.
+                        ContentValues saved=new ContentValues();
+                        saved.put("partial",data.toString());
+                        db.update("jobs",saved,"id=? AND active_key IS NOT NULL",args(id));
+                        state(db,id,"retry","Teilergebnis. Suche wird automatisch fortgesetzt.",false);
+                    } else {
+                        boolean written=true;
+                        try { writeAlbum(db,current,albumId); }
+                        catch(SQLiteConstraintException e) {
+                            if (albumId == 0) written=false;
+                            else {
+                                // Keep the original edition when the inferred format collides.
+                                JSONObject before = readAlbum(db,albumId);
+                                if (before.has("format")) put(current,"format",before.opt("format")); else current.remove("format");
+                                writeAlbum(db,current,albumId);
+                            }
+                        }
+                        if (!written) state(db,id,"duplicate","Diese Ausgabe ist bereits gespeichert.",true);
+                        else if (retry) state(db,id,"retry","Teilergebnis gespeichert. Suche wird automatisch fortgesetzt.",false);
+                        else state(db,id,"complete",data.optBoolean("retry") ?
+                                "Teilergebnis gespeichert. Eine Quelle blieb vorübergehend unerreichbar." :
+                                (albumId>0?"Fehlende Angaben ergänzt, soweit verfügbar.":"Album gespeichert."),true);
+                    }
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+    }
+
+    private static String[] args(long id) { return new String[]{Long.toString(id)}; }
+
+    private static JSONObject parse(String s) {
+        try { return new JSONObject(s); }
+        catch (JSONException e) { throw new IllegalStateException("Ungültiger lokaler Datensatz.",e); }
+    }
+    private static void put(JSONObject target,String key,Object value) {
+        try { target.put(key,value); }
+        catch (JSONException e) { throw new IllegalArgumentException("Ungültiger Wert für " + key,e); }
+    }
+}

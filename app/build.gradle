@@ -1,0 +1,78 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def releaseSigning = [
+    storePath: System.getenv('VAULT_KEYSTORE_PATH'),
+    storePassword: System.getenv('VAULT_KEYSTORE_PASSWORD'),
+    keyAlias: System.getenv('VAULT_KEY_ALIAS'),
+    keyPassword: System.getenv('VAULT_KEY_PASSWORD')
+]
+def releaseSigningReady = releaseSigning.values().every { it != null && !it.isEmpty() }
+def releaseSigningRequested = releaseSigning.values().any { it != null && !it.isEmpty() }
+    || System.getenv('VAULT_KEYSTORE_TYPE')
+if (releaseSigningRequested && (!releaseSigningReady || !file(releaseSigning.storePath).isFile())) {
+    throw new GradleException('Release signing requires an existing VAULT_KEYSTORE_PATH, VAULT_KEYSTORE_PASSWORD, VAULT_KEY_ALIAS and VAULT_KEY_PASSWORD.')
+}
+
+android {
+    namespace 'de.vault.hiphop.next'
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+
+    defaultConfig {
+        applicationId 'de.vault.hiphop.vault20'
+        minSdk 26
+        targetSdk 35
+        versionCode 21
+        versionName '2.0.0'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    signingConfigs {
+        if (releaseSigningReady) {
+            release {
+                storeFile file(releaseSigning.storePath)
+                storeType System.getenv('VAULT_KEYSTORE_TYPE') ?: 'PKCS12'
+                storePassword releaseSigning.storePassword
+                keyAlias releaseSigning.keyAlias
+                keyPassword releaseSigning.keyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (releaseSigningReady) signingConfig signingConfigs.release
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Debug builds are only for tests. Never produce an unsigned or debug-signed
+// distributable by accidentally invoking a release packaging task without a key.
+tasks.configureEach {
+    if (name ==~ /(?:package|sign|assemble|bundle).*Release(?:Bundle)?/) {
+        doFirst {
+            if (!releaseSigningReady) {
+                throw new GradleException('No permanent Vault 2.0 release signing key configured. Set the VAULT_KEYSTORE_* and VAULT_KEY_* environment variables.')
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.work:work-runtime:2.10.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250107'
+    androidTestImplementation 'androidx.test:core:1.6.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test:rules:1.6.1'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.work:work-testing:2.10.1'
+}

@@ -1,0 +1,159 @@
+package de.vault.hiphop.next;
+
+import static org.junit.Assert.*;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.Intent;
+import androidx.test.core.app.ActivityScenario;
+import androidx.test.core.app.ApplicationProvider;
+import androidx.test.platform.app.InstrumentationRegistry;
+import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.work.ListenableWorker;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import java.io.IOException;
+
+@RunWith(AndroidJUnit4.class)
+public final class VaultInstrumentedTest {
+    private static final String DB="instrumentation-fixture.db";
+    Context context;
+    VaultStore store;
+
+    @Before public void open() {
+        context=ApplicationProvider.getApplicationContext();
+        context.deleteDatabase(DB);
+        store=new VaultStore(context,DB);
+    }
+    @After public void close() {
+        store.closeForTest();
+        context.deleteDatabase(DB);
+    }
+
+    @Test public void launchesAnIndependentPackage() {
+        assertEquals("de.vault.hiphop.vault20",context.getPackageName());
+        Intent launcher=context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        assertNotNull(launcher);
+        ResolveInfo resolved=context.getPackageManager().resolveActivity(launcher,PackageManager.MATCH_DEFAULT_ONLY);
+        assertNotNull(resolved);
+        assertEquals(MainActivity.class.getName(),resolved.activityInfo.name);
+        assertEquals(0,context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_ALLOW_BACKUP);
+    }
+
+    @Test public void opensTheNativeCollectionScreen() {
+        try(ActivityScenario<MainActivity> scenario=ActivityScenario.launch(MainActivity.class)) {
+            scenario.onActivity(activity->{
+                View content=activity.findViewById(android.R.id.content);
+                assertTrue(containsText(content,"Hip-Hop Vault"));
+                assertTrue(containsText(content,"+  Album finden"));
+            });
+        }
+    }
+
+    private static boolean containsText(View view,String expected) {
+        if(view instanceof TextView && expected.contentEquals(((TextView)view).getText()))return true;
+        if(view instanceof ViewGroup) {
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++)if(containsText(group.getChildAt(i),expected))return true;
+        }
+        return false;
+    }
+
+    private static void shell(String command) throws Exception {
+        try(ParcelFileDescriptor fd=InstrumentationRegistry.getInstrumentation().getUiAutomation().executeShellCommand(command);
+            java.io.InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+            byte[] discard=new byte[512];
+            while(in.read(discard)!=-1) { }
+        }
+    }
+
+    @Test public void workManagerProcessesAnAlbumJobWithScreenOffAndNoActivity() throws Exception {
+        VaultStore appStore=new VaultStore(context);
+        String fixture="Fixture "+System.nanoTime();
+        long album=appStore.save(new JSONObject().put("artist",fixture).put("title","Android fixture"));
+        PowerManager power=context.getSystemService(PowerManager.class);
+        try {
+            shell("input keyevent KEYCODE_SLEEP");
+            long deadline=SystemClock.elapsedRealtime()+10_000;
+            while(power.isInteractive()&&SystemClock.elapsedRealtime()<deadline) SystemClock.sleep(200);
+            assertFalse("Unable to turn emulator screen off",power.isInteractive());
+            long id=VaultJobs.add(context,fixture,"Android fixture");
+            deadline=SystemClock.elapsedRealtime()+45_000;
+            JSONObject job=appStore.readJob(id);
+            while(!"duplicate".equals(job.optString("status"))&&SystemClock.elapsedRealtime()<deadline) {
+                SystemClock.sleep(300);
+                job=appStore.readJob(id);
+            }
+            assertEquals("duplicate",job.getString("status"));
+            assertFalse("Screen woke while job was running",power.isInteractive());
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP");
+            appStore.delete(album);
+        }
+    }
+
+    @Test public void importsLegacyArrayAndEnvelopeWithoutOverwriting() throws Exception {
+        String legacy="{\"version\":1,\"albums\":[{\"id\":\"old-1\",\"artist\":\"Nas\",\"title\":\"Illmatic\",\"format\":\"CD\",\"year\":\"1994\",\"tracks\":\"N.Y. State of Mind\",\"favorite\":true}]}";
+        assertEquals(1,store.importJson(legacy).getInt("added"));
+        assertEquals(1,store.importJson("[{\"artist\":\"nas\",\"title\":\"illmatic\",\"format\":\"cd\",\"year\":\"2026\"}]").getInt("duplicates"));
+        assertEquals(2,store.importJson("[null,{\"title\":\"orphan\"}]").getInt("invalid"));
+        assertEquals("1994",store.albums().get(0).getString("year"));
+        assertTrue(store.albums().get(0).getBoolean("favorite"));
+        assertEquals("N.Y. State of Mind",new JSONObject(store.exportJson()).getJSONArray("albums").getJSONObject(0).getString("tracks"));
+        try { store.importJson("{\"albums\":[]} extra"); fail(); }
+        catch(IllegalArgumentException expected) { assertEquals(1,store.albums().size()); }
+    }
+
+    @Test public void workerPersistsRetryAndPartialMatchThenCreatesAlbumExactlyOnce() throws Exception {
+        long id=store.queue(0,"Nas","Illmatic");
+        assertEquals(id,store.queue(0,"NAS","illmatic"));
+        assertEquals(ListenableWorker.Result.retry(),AlbumWorker.process(store,id,(a,t)->
+                new JSONObject("{\"year\":\"1994\",\"retry\":true}"),()->false));
+        assertEquals(0,store.albums().size());
+        store.closeForTest();
+        store=new VaultStore(context,DB);
+        assertEquals("retry",store.readJob(id).getString("status"));
+        assertEquals(1,store.readJob(id).getInt("attempts"));
+        assertEquals(ListenableWorker.Result.retry(),AlbumWorker.process(store,id,(a,t)->{
+            throw new IOException("fixture outage");
+        },()->false));
+        assertEquals(ListenableWorker.Result.success(),AlbumWorker.process(store,id,(a,t)->
+                new JSONObject("{\"label\":\"Columbia\",\"format\":\"CD\"}"),()->false));
+        assertEquals(ListenableWorker.Result.success(),AlbumWorker.process(store,id,(a,t)->{
+            fail("Terminal work must not look up again"); return null;
+        },()->false));
+        assertEquals(1,store.albums().size());
+        assertEquals("1994",store.albums().get(0).getString("year"));
+        assertEquals("Columbia",store.albums().get(0).getString("label"));
+        assertEquals("complete",store.readJob(id).getString("status"));
+        assertEquals(3,store.readJob(id).getInt("attempts"));
+    }
+
+    @Test public void updatesOnlyMissingFieldsAndMergesPartialUserEdits() throws Exception {
+        long album=store.save(new JSONObject("{\"artist\":\"Nas\",\"title\":\"Illmatic\",\"year\":\"1994\",\"format\":\"Vinyl\"}"));
+        long job=store.queue(album,"Nas","Illmatic");
+        AlbumWorker.process(store,job,(a,t)->new JSONObject("{\"year\":\"2000\",\"format\":\"CD\",\"label\":\"Columbia\"}"),()->false);
+        store.save(new JSONObject().put("id",album).put("notes","Erstpressung"));
+        JSONObject saved=store.album(album);
+        assertEquals("1994",saved.getString("year"));
+        assertEquals("Vinyl",saved.getString("format"));
+        assertEquals("Columbia",saved.getString("label"));
+        assertEquals("Erstpressung",saved.getString("notes"));
+    }
+
+    @Test public void terminalNoMatchDoesNotCreateAnAlbum() throws Exception {
+        long job=store.queue(0,"No Example","Nothing");
+        AlbumWorker.process(store,job,(a,t)->null,()->false);
+        assertEquals(0,store.albums().size());
+        assertEquals("not_found",store.readJob(job).getString("status"));
+    }
+}

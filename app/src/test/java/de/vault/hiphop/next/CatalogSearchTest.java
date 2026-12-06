@@ -74,6 +74,24 @@ public final class CatalogSearchTest {
         assertEquals(0, Metadata.searchCandidates("", "", UPC, "", (url, token) -> releases()).size());
     }
 
+    @Test public void itunesIsOnlyADigitalFallbackAndArtworkIsNotImported() throws Exception {
+        List<JSONObject> choices = Metadata.searchCandidates("Nas", "Illmatic", null, "", (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/")) return releases();
+            assertTrue(url.contains("itunes.apple.com/search?"));
+            return new JSONObject().put("results", new JSONArray().put(new JSONObject()
+                    .put("artistName", "Nas").put("collectionName", "Illmatic")
+                    .put("collectionId", 42).put("collectionViewUrl", "https://music.apple.com/album/42")
+                    .put("releaseDate", "1994-04-19T07:00:00Z")
+                    .put("artworkUrl100", "https://example.test/cover.jpg")));
+        });
+        assertEquals(1, choices.size());
+        assertEquals("Digital", choices.get(0).getString("format"));
+        assertEquals("iTunes", choices.get(0).getString("source"));
+        assertFalse(choices.get(0).has("cover"));
+        assertFalse(choices.get(0).has("barcode"));
+        assertEquals("1994", choices.get(0).getString("year"));
+    }
+
     @Test public void selectedExactEditionKeepsTracksIfItsArtworkSourceIsDown() throws Exception {
         JSONObject candidate = new JSONObject().put("artist", "2Pac").put("title", "Album")
                 .put("format", "Vinyl").put("musicBrainzReleaseId", RELEASE_B);

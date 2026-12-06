@@ -82,6 +82,7 @@ public final class MainActivity extends Activity {
     private VaultStore store;
     private TextView stats, jobsButton, empty, layoutButton;
     private EditText search;
+    private Spinner filterSelector;
     private GridView list;
     private AlbumAdapter adapter;
     private List<JSONObject> albums = Collections.emptyList();
@@ -158,6 +159,7 @@ public final class MainActivity extends Activity {
         LinearLayout options = row();
         options.setGravity(Gravity.CENTER_VERTICAL);
         Spinner selector = spinner(FILTERS);
+        filterSelector = selector;
         filter = state == null ? 0 : state.getInt("filter", 0);
         selector.setSelection(filter);
         selector.setContentDescription("Sammlungsfilter");
@@ -358,6 +360,14 @@ public final class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Barcode suchen")
                 .setView(scroller(body)).setNegativeButton("Abbrechen", null)
                 .setNeutralButton("Scannen", null).setPositiveButton("Suchen", null).create();
+        add(body, button("In meiner Sammlung prüfen", false, () -> {
+            String gtin = BarcodeDecoder.normalizeGtin(value(code));
+            if (gtin == null) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
+            dialog.dismiss();
+            filter = 0;
+            filterSelector.setSelection(0);
+            search.setText(gtin);
+        }), 8);
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             dialog.dismiss();

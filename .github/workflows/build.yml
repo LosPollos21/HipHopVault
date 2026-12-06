@@ -27,6 +27,33 @@ jobs:
           sed -i "s/applicationId 'de.vault.hiphop'/applicationId 'de.vault.hiphop.next'/; s/versionCode 15/versionCode 20/; s/versionName '1.5'/versionName '2.0-preview'/" app/build.gradle
           sed -i 's/android:label="Hip-Hop Vault"/android:label="Hip-Hop Vault 2.0"/' app/src/main/AndroidManifest.xml
           grep -q "applicationId 'de.vault.hiphop.next'" app/build.gradle
+      - name: Oberfläche und Suchlogik verbessern
+        working-directory: projekt
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('app/src/main/assets/index.html')
+          s=p.read_text()
+          s=s.replace('</style>', '''
+          body{padding:16px 16px 100px;background:#101010} header{padding:12px 0;border-bottom:1px solid #554522} .album{border:1px solid #34302a} .nav{padding-bottom:18px} .nav button{flex:1;border:0;background:transparent} .cover{border-bottom:1px solid #333} .info button{font-size:13px} #editor{border:1px solid #554522} button.gold{min-height:48px}
+          </style>''')
+          s=s.replace('App geöffnet lassen.','Fortschritt wird gespeichert. Bei Unterbrechung erneut Start / Fortsetzen wählen.')
+          s=s.replace("if(!data||['cover','year','label','tracks'].some(k=>!a[k]&&!data[k]))","if(!data||['cover','year','label','tracks'].some(k=>!a[k]&&!data[k]))")
+          s=s.replace("catch(e){if(source!=='auto')throw e}","catch(e){if(source!=='auto')throw e;result.error=true}")
+          s=s.replace("return ok?result:null","if(!ok&&result.error)throw Error('Datenbank vorübergehend nicht erreichbar');return ok?result:null")
+          s=s.replace("const queue=saved&&saved.source===source?saved.ids.map(id=>albums.find(a=>a.id===id)).filter(Boolean):albums.slice();","const candidates=[];for(const a of albums)if(missing(a)||await pixels(a.cover)<600)candidates.push(a);const queue=saved&&saved.source===source?saved.ids.map(id=>albums.find(a=>a.id===id)).filter(Boolean):candidates;")
+          s=s.replace("let i=0,changed=0,errors=0;","let i=0,changed=0,errors=0;const retry=[];")
+          s=s.replace("errors++;review.push(a.artist","errors++;retry.push(a.id);review.push(a.artist")
+          s=s.replace("if(!paused&&i===queue.length)localStorage.removeItem('batchCheckpoint');","if(retry.length||paused)localStorage.setItem('batchCheckpoint',JSON.stringify({source,ids:[...retry,...queue.slice(i).map(x=>x.id)]}));else localStorage.removeItem('batchCheckpoint');")
+          p.write_text(s)
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('app/src/main/assets/index.html')
+          s=p.read_text()
+          Path('/tmp/vault-check.js').write_text(s.split('<script>',1)[1].split('</script>',1)[0])
+          PY
+          node --check /tmp/vault-check.js
       - name: APK erstellen
         working-directory: projekt
         run: gradle assembleDebug

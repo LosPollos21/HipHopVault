@@ -11,10 +11,6 @@ def releaseSigning = [
 def releaseSigningReady = releaseSigning.values().every { it != null && !it.isEmpty() }
 def releaseSigningRequested = releaseSigning.values().any { it != null && !it.isEmpty() }
     || System.getenv('VAULT_KEYSTORE_TYPE')
-if (releaseSigningRequested && (!releaseSigningReady || !file(releaseSigning.storePath).isFile())) {
-    throw new GradleException('Release signing requires an existing VAULT_KEYSTORE_PATH, VAULT_KEYSTORE_PASSWORD, VAULT_KEY_ALIAS and VAULT_KEY_PASSWORD.')
-}
-
 android {
     namespace 'de.vault.hiphop.next'
     compileSdk 35
@@ -52,6 +48,10 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+if (releaseSigningRequested && (!releaseSigningReady || !file(releaseSigning.storePath).isFile())) {
+    throw new GradleException('Release signing requires an existing VAULT_KEYSTORE_PATH, VAULT_KEYSTORE_PASSWORD, VAULT_KEY_ALIAS and VAULT_KEY_PASSWORD.')
 }
 
 // Debug builds are only for tests. Never produce an unsigned or debug-signed

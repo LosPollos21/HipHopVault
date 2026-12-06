@@ -554,6 +554,8 @@ public final class MainActivity extends Activity {
         CheckBox favorite = check("Als Favorit markieren", old.optBoolean("favorite"));
         add(body, wish, 8);
         add(body, favorite, 0);
+        CheckBox enrich = check("Fehlende Angaben online ergänzen", true);
+        if (original == null) add(body, enrich, 6);
 
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? "Album manuell hinzufügen" : "Album bearbeiten")
                 .setView(scroller(body)).setNegativeButton("Abbrechen", null).setPositiveButton("Speichern", null).create();
@@ -581,10 +583,17 @@ public final class MainActivity extends Activity {
                 if (original == null || wish.isChecked() != old.optBoolean("wish")) patch.put("wish", wish.isChecked());
                 if (original == null || favorite.isChecked() != old.optBoolean("favorite")) patch.put("favorite", favorite.isChecked());
             } catch (org.json.JSONException e) { toast("Das Album konnte nicht gelesen werden."); return; }
+            boolean enrichNew = original == null && enrich.isChecked();
             v.setEnabled(false);
             async(() -> {
-                store.save(patch);
-                ui(() -> { dialog.dismiss(); toast("Album gespeichert."); refresh(true); });
+                long id = store.save(patch);
+                String status = "Album gespeichert.";
+                if (enrichNew) {
+                    try { VaultJobs.enrichOne(getApplicationContext(), id); }
+                    catch (RuntimeException e) { status = "Album gespeichert. Online-Ergänzung bitte über das Menü starten."; }
+                }
+                String message = status;
+                ui(() -> { dialog.dismiss(); toast(message); refresh(true); });
             }, error -> {
                 v.setEnabled(true);
                 toast(error instanceof IllegalArgumentException ? "Diesen Eintrag gibt es bereits oder eine Angabe ist ungültig."

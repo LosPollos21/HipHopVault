@@ -21,26 +21,36 @@ def adb(*args, **kwargs):
 def copy_database(directory):
     database = directory / "vault20.db"
     with database.open("wb") as target:
-        adb("exec-out", "run-as", PACKAGE, "cat", DATABASE, stdout=target)
+        adb("shell", "-T", "run-as", PACKAGE, "cat", DATABASE, stdout=target)
     wal = subprocess.run(
-        ("adb", "exec-out", "run-as", PACKAGE, "sh", "-c",
-         f"'if [ -f {DATABASE}-wal ]; then cat {DATABASE}-wal; fi'"),
-        check=True, capture_output=True,
-    ).stdout
-    if wal:
-        (directory / "vault20.db-wal").write_bytes(wal)
+        ("adb", "shell", "-T", "run-as", PACKAGE, "cat", DATABASE + "-wal"),
+        capture_output=True,
+    )
+    path = directory / "vault20.db-wal"
+    if wal.returncode == 0:
+        path.write_bytes(wal.stdout)
+    elif b"No such file" in wal.stderr:
+        path.unlink(missing_ok=True)
+    else:
+        wal.check_returncode()
     return database
 
 
 adb("install", sys.argv[1])
 adb("shell", "am", "start", "-W", "-n", ACTIVITY)
 for _ in range(40):
-    if subprocess.run(("adb", "shell", "run-as", PACKAGE, "test", "-s", DATABASE),
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    try:
+        # The file can appear before SQLite commits its schema into the WAL.
+        with tempfile.TemporaryDirectory() as source:
+            database = copy_database(Path(source))
+            with sqlite3.connect(database) as db:
+                db.execute("SELECT id FROM albums LIMIT 0")
+                db.execute("SELECT id FROM jobs LIMIT 0")
         break
-    time.sleep(0.25)
+    except (subprocess.CalledProcessError, sqlite3.Error):
+        time.sleep(0.25)
 else:
-    raise RuntimeError("The baseline app did not create its database")
+    raise RuntimeError("The baseline app did not create its album and job tables")
 adb("shell", "am", "force-stop", PACKAGE)
 
 with tempfile.TemporaryDirectory() as seed, tempfile.TemporaryDirectory() as result:

@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Projekt entpacken
-        run: unzip -o HipHopVault-v1.4-GitHub.zip -d projekt
+        run: unzip -o HipHopVault-v1.5-Vorabversion.zip -d projekt
 
       - uses: actions/setup-java@v4
         with:
@@ -28,4 +28,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: HipHopVault-apk
-          path: projekt/app/build/outputs/apk/debug/app-debug.apk
+          path: projekt/app/build/outputs/apk/debug/*.apk

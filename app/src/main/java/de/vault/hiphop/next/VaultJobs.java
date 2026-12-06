@@ -7,7 +7,6 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
-import androidx.work.Data;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
@@ -26,7 +25,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 public final class VaultJobs {
     private static final String TOKEN_ALIAS="vault20_discovery";
-    private static final String TAG="vault20.metadata";
+    private static final String QUEUE="vault21.queue";
     private static final int TIMEOUT_SECONDS=30;
     private VaultJobs() {}
 
@@ -41,7 +40,7 @@ public final class VaultJobs {
     public static long add(Context context,String artist,String title) {
         VaultStore store=new VaultStore(context);
         long id=store.queue(0,artist,title);
-        schedule(context,id);
+        schedule(context);
         return id;
     }
 
@@ -49,23 +48,23 @@ public final class VaultJobs {
         int count=0;
         VaultStore store=new VaultStore(context);
         for(JSONObject a:store.albums())
-            if(queueEnrichment(context,store,a)) count++;
+            if(queueEnrichment(store,a)) count++;
+        if(count>0) schedule(context);
         return count;
     }
 
     public static void enrichOne(Context context,long id) {
         VaultStore store=new VaultStore(context);
         JSONObject a=store.album(id);
-        if(a!=null) queueEnrichment(context,store,a);
+        if(a!=null && queueEnrichment(store,a)) schedule(context);
     }
 
-    private static boolean queueEnrichment(Context context,VaultStore store,JSONObject a) {
+    private static boolean queueEnrichment(VaultStore store,JSONObject a) {
         boolean incomplete=false;
         for(String key:new String[]{"year","label","format","tracks","cover"}) incomplete|=VaultStore.missing(a,key);
         int pixels=a.optInt("coverPixels");
         if(!incomplete && !(pixels>0 && pixels<1200)) return false;
-        long id=store.queue(a.optLong("id"),a.optString("artist"),a.optString("title"));
-        schedule(context,id);
+        store.queue(a.optLong("id"),a.optString("artist"),a.optString("title"));
         return true;
     }
 
@@ -75,17 +74,21 @@ public final class VaultJobs {
         if(j==null) return;
         long albumId=j.optLong("albumId");
         if(albumId>0&&store.album(albumId)==null) return;
-        long id=store.queue(albumId,j.optString("artist"),j.optString("title"));
-        schedule(context,id);
+        store.queue(albumId,j.optString("artist"),j.optString("title"));
+        schedule(context);
     }
 
-    static void schedule(Context context,long id) {
-        OneTimeWorkRequest work=new OneTimeWorkRequest.Builder(AlbumWorker.class)
-                .setInputData(new Data.Builder().putLong("jobId",id).build())
+    static void schedule(Context context) {
+        OneTimeWorkRequest work=new OneTimeWorkRequest.Builder(QueueWorker.class)
                 .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL,TIMEOUT_SECONDS,TimeUnit.SECONDS)
-                .addTag(TAG).build();
-        WorkManager.getInstance(context).enqueueUniqueWork("vault20.album."+id,ExistingWorkPolicy.KEEP,work);
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL,TIMEOUT_SECONDS,TimeUnit.SECONDS).build();
+        WorkManager.getInstance(context).enqueueUniqueWork(QUEUE,ExistingWorkPolicy.APPEND_OR_REPLACE,work);
+    }
+
+    static void scheduleWake(Context context, long delayMs) {
+        OneTimeWorkRequest wake=new OneTimeWorkRequest.Builder(QueueWakeWorker.class)
+                .setInitialDelay(Math.max(1000, delayMs),TimeUnit.MILLISECONDS).build();
+        WorkManager.getInstance(context).enqueueUniqueWork(QUEUE+".wake",ExistingWorkPolicy.REPLACE,wake);
     }
 
     private static SharedPreferences prefs(Context context) {

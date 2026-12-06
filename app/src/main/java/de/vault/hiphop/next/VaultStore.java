@@ -224,7 +224,24 @@ public final class VaultStore {
 
     List<JSONObject> recentResults() { return readJobs("WHERE active_key IS NULL ORDER BY updated DESC,id DESC LIMIT 50"); }
 
-    List<JSONObject> unfinished() { return readJobs("WHERE active_key IS NOT NULL ORDER BY id"); }
+    record QueueEntry(long id, String status, int attempts, long updated) {}
+
+    List<QueueEntry> queueEntries() {
+        var entries = new ArrayList<QueueEntry>();
+        try (Cursor c = database.getReadableDatabase().rawQuery(
+                "SELECT id,status,attempts,updated FROM jobs WHERE active_key IS NOT NULL "
+                        + "ORDER BY CASE status WHEN 'retry' THEN 1 ELSE 0 END, "
+                        + "CASE WHEN album_id IS NULL OR album_id=0 THEN 0 ELSE 1 END, id", null)) {
+            while (c.moveToNext()) entries.add(new QueueEntry(c.getLong(0), c.getString(1), c.getInt(2), c.getLong(3)));
+        }
+        return entries;
+    }
+
+    void recoverInterrupted() {
+        database.getWritableDatabase().execSQL(
+                "UPDATE jobs SET status='pending',attempts=MAX(0,attempts-1),message='' "
+                        + "WHERE active_key IS NOT NULL AND status='running'");
+    }
 
     private List<JSONObject> readJobs(String clause) {
         var list = new ArrayList<JSONObject>();
@@ -376,19 +393,22 @@ public final class VaultStore {
                                 if (!Objects.equals(beforeFields[i], current.opt(CHANGE_FIELDS[i])))
                                     changed.add(CHANGE_LABELS[i]);
                             String added = changed.isEmpty() ? "" : "Ergänzt: " + String.join(", ", changed) + ".";
+                            String sources = data.optString("retrySources");
+                            String trouble = sources.isEmpty() ? "Nicht alle Quellen waren erreichbar."
+                                    : sources + ": vorübergehend nicht erreichbar.";
                             if (retry) {
                                 put(data, "_appliedFields", new JSONArray(changed));
                                 ContentValues saved = new ContentValues();
                                 saved.put("partial", data.toString());
                                 db.update("jobs", saved, "id=? AND active_key IS NOT NULL", args(id));
                                 state(db, id, "retry", added.isEmpty()
-                                        ? "Eine Quelle ist vorübergehend nicht erreichbar. Erneuter Versuch folgt."
-                                        : added + " Suche wird automatisch fortgesetzt.", false);
+                                        ? trouble + " Erneuter Versuch folgt."
+                                        : added + " " + trouble + " Erneuter Versuch folgt.", false);
                             } else if (!changed.isEmpty()) {
                                 state(db, id, "enriched", added + (data.optBoolean("retry")
-                                        ? " Nicht alle Quellen waren erreichbar." : ""), true);
+                                        ? " " + trouble : ""), true);
                             } else if (data.optBoolean("retry")) {
-                                state(db, id, "failed", "Nicht alle Quellen waren erreichbar. Keine Angaben ergänzt.", true);
+                                state(db, id, "failed", trouble + " Keine Angaben ergänzt.", true);
                             } else {
                                 state(db, id, "unchanged", "Keine weiteren Angaben gefunden.", true);
                             }

@@ -40,63 +40,107 @@ final class Metadata {
 
     private Metadata() {}
 
-    static JSONObject lookup(String artist, String title, String discogsToken)
-            throws IOException, JSONException {
+    static JSONObject lookup(String artist, String title, String discogsToken,
+            JSONObject existing, JSONObject previous) throws IOException, JSONException {
+        return lookup(artist, title, discogsToken, existing, previous, Metadata::json);
+    }
+
+    /** Available values count toward the goal; do not make detail calls for already filled fields. */
+    static JSONObject lookup(String artist, String title, String discogsToken,
+            JSONObject existing, JSONObject previous, CatalogRequest request) throws IOException, JSONException {
         if (normalize(artist).isEmpty() || normalize(title).isEmpty()) return null;
 
         JSONObject result = new JSONObject();
-        boolean retry = false;
         String token = discogsToken == null ? "" : discogsToken.trim();
+        var failed = new java.util.LinkedHashSet<String>();
+        boolean needCover = coverNeeded(existing, previous);
+        if (!missingCore(existing, previous, result) && !needCover && existing != null)
+            return album(artist, title, "");
+
         try {
-            merge(result, musicBrainz(artist, title));
+            merge(result, musicBrainz(artist, title, existing, previous, request));
+            if (result.optBoolean("retry")) failed.add("MusicBrainz");
         } catch (IOException | JSONException e) {
-            retry = true;
+            failed.add("MusicBrainz");
         }
 
-        if (has(result, "musicBrainzReleaseId")) {
-            try {
-                String release = result.getString("musicBrainzReleaseId");
-                JSONObject art = coverArt("release", release);
-                if (art == null && has(result, "musicBrainzReleaseGroupId")) {
-                    art = coverArt("release-group", result.getString("musicBrainzReleaseGroupId"));
+        if (needCover) {
+            String release = result.optString("musicBrainzReleaseId",
+                    previous == null ? "" : previous.optString("musicBrainzReleaseId"));
+            String group = result.optString("musicBrainzReleaseGroupId",
+                    previous == null ? "" : previous.optString("musicBrainzReleaseGroupId"));
+            if (mbid(release)) {
+                try {
+                    JSONObject art = coverArt("release", release, request);
+                    if (art == null && mbid(group)) art = coverArt("release-group", group, request);
+                    merge(result, art);
+                } catch (IOException | JSONException e) {
+                    failed.add("Cover Art Archive");
                 }
-                merge(result, art);
-            } catch (IOException | JSONException e) {
-                retry = true;
             }
         }
 
-        // Discogs provides factual catalog data, but its restricted images are not imported.
-        if (!token.isEmpty() && (!has(result,"year") || !has(result,"label")
-                || !has(result,"format") || !has(result,"tracks"))) {
+        if (!token.isEmpty() && missingCore(existing, previous, result)) {
             try {
-                merge(result, discogs(artist, title, token));
+                merge(result, discogs(artist, title, token, request));
             } catch (CredentialException e) {
                 result.put("discogsAuthRequired", true);
             } catch (IOException | JSONException e) {
-                retry = true;
+                failed.add("Discogs");
             }
         }
 
-        if (!has(result, "year") || !has(result, "tracks")) {
+        boolean needYear = missingAcross("year", existing, previous, result);
+        boolean needTracks = missingAcross("tracks", existing, previous, result);
+        if (needYear || needTracks) {
             try {
-                merge(result, itunes(artist, title, !has(result, "tracks")));
+                JSONObject apple = itunes(artist, title, needTracks, request);
+                if (apple != null && apple.optBoolean("retry")) failed.add("iTunes");
+                merge(result, apple);
             } catch (IOException | JSONException e) {
-                retry = true;
+                failed.add("iTunes");
             }
         }
 
-        if (!has(result, "title")) {
-            if (retry) throw new IOException("Mindestens ein Musikkatalog ist vorübergehend nicht erreichbar.");
-            return null;
-        }
-        if ((retry || result.optBoolean("retry"))
-                && (!complete(result) || result.optInt("coverPixels") < 1200)) {
+        result.remove("retry");
+        boolean coreMissing = missingCore(existing, previous, result);
+        boolean coverMissing = needCover && !has(result, "cover");
+        if (!coreMissing) failed.remove("Discogs");
+        if (!coverMissing) failed.remove("Cover Art Archive");
+        if (!coreMissing && !coverMissing) failed.remove("MusicBrainz");
+        if (!missingAcross("year", existing, previous, result)
+                && !missingAcross("tracks", existing, previous, result)) failed.remove("iTunes");
+        if (!failed.isEmpty()) {
+            String sources = String.join(", ", failed);
+            if (!has(result, "title")) throw new CatalogUnavailable(sources);
             result.put("retry", true);
-        } else {
-            result.remove("retry");
+            result.put("retrySources", sources);
         }
+        if (!has(result, "title")) return null;
         return result;
+    }
+
+    static final class CatalogUnavailable extends IOException {
+        final String sources;
+        CatalogUnavailable(String sources) { super("Katalog vorübergehend nicht erreichbar"); this.sources = sources; }
+    }
+
+    private static boolean coverNeeded(JSONObject existing, JSONObject previous) {
+        if (has(previous, "cover")) return false;
+        if (!has(existing, "cover")) return true;
+        int pixels = existing.optInt("coverPixels");
+        return pixels > 0 && pixels < 1200 && !existing.optString("cover").startsWith("data:");
+    }
+
+    private static boolean missingCore(JSONObject existing, JSONObject previous, JSONObject fresh) {
+        for (String key : new String[]{"year", "label", "format", "tracks"})
+            if (missingAcross(key, existing, previous, fresh)) return true;
+        return false;
+    }
+
+    private static boolean missingAcross(String key, JSONObject... sources) {
+        for (JSONObject source : sources) if (has(source, key)) return false;
+        return true;
     }
 
     @FunctionalInterface
@@ -229,8 +273,10 @@ final class Metadata {
                         + "&term=" + encode(searchArtist(artist) + " " + title), ""), "results");
                 for (int i = 0; i < rows.length(); i++) {
                     JSONObject row = rows.optJSONObject(i);
-                    if (row == null || !artistExact(artist, row.optString("artistName"))
-                            || !exact(title, row.optString("collectionName"))) continue;
+                    if (row == null || !artistExact(artist, row.optString("artistName"))) continue;
+                    String candidateTitle = row.optString("collectionName");
+                    boolean alternate = !exact(title, candidateTitle);
+                    if (alternate && !sameDigitalEditionFamily(title, candidateTitle)) continue;
                     long id = row.optLong("collectionId");
                     if (id <= 0 || !seen.add("it:" + id)) continue;
                     JSONObject data = album(row.optString("artistName"), row.optString("collectionName"), "iTunes");
@@ -238,7 +284,7 @@ final class Metadata {
                     data.put("format", "Digital");
                     put(data, "year", year(row.optString("releaseDate")));
                     put(data, "itunesUrl", safeAsset(row.optString("collectionViewUrl"), "apple.com"));
-                    choices.add(new Choice(data, 50));
+                    choices.add(new Choice(data, alternate ? 40 : 50));
                 }
             } catch (IOException | JSONException e) {
                 if (failure == null) failure = catalogFailure(e);
@@ -379,12 +425,8 @@ final class Metadata {
         return exact(searchArtist(a), searchArtist(b));
     }
 
-    private static boolean complete(JSONObject o) {
-        return has(o, "year") && has(o, "label") && has(o, "format")
-                && has(o, "tracks") && has(o, "cover");
-    }
-
     private static boolean has(JSONObject o, String key) {
+        if (o == null) return false;
         Object v = o.opt(key);
         return v != null && v != JSONObject.NULL && !v.toString().trim().isEmpty()
                 && (!(v instanceof JSONArray) || ((JSONArray) v).length() > 0);
@@ -470,9 +512,16 @@ final class Metadata {
         return text.toString().trim();
     }
 
-    private static JSONObject musicBrainz(String artist, String title) throws IOException, JSONException {
+    private static JSONObject musicBrainz(String artist, String title, JSONObject existing, JSONObject previous,
+            CatalogRequest request) throws IOException, JSONException {
         String q = "release:" + quoted(title) + " AND " + mbArtistQuery(artist);
-        JSONArray releases = array(json(MB + "release/?fmt=json&limit=35&query=" + encode(q), ""), "releases");
+        String known = previous == null ? "" : previous.optString("musicBrainzReleaseId");
+        if (mbid(known) && !missingCore(existing, previous, null)) {
+            // Previous partial data already identifies the release; only the cover is still missing.
+            return album(artist, title, "MusicBrainz").put("musicBrainzReleaseId", known)
+                    .put("musicBrainzReleaseGroupId", previous.optString("musicBrainzReleaseGroupId"));
+        }
+        JSONArray releases = array(request.read(MB + "release/?fmt=json&limit=35&query=" + encode(q), ""), "releases");
         JSONObject best = null;
         int bestScore = Integer.MIN_VALUE;
         boolean tieAcrossGroups = false;
@@ -508,17 +557,18 @@ final class Metadata {
             }
         }
         if (best == null || tieAcrossGroups) return null;
+        JSONObject summary = mbRelease(best, best, artist, title, false);
+        if (!missingCore(existing, previous, summary)) return summary;
         String id = best.getString("id");
-        JSONObject details;
-        boolean detailsRetry = false;
+        boolean wantTracks = missingAcross("tracks", existing, previous, summary);
         try {
-            details = json(MB + "release/" + id + "?fmt=json&inc=recordings+labels+artist-credits+release-groups", "");
+            JSONObject details = request.read(MB + "release/" + id + "?fmt=json&inc="
+                    + (wantTracks ? "recordings+" : "") + "labels+release-groups", "");
+            if (details != null) return mbRelease(details, best, artist, title, false);
         } catch (IOException | JSONException ignored) {
-            details = best;
-            detailsRetry = true;
+            summary.put("retry", true);
         }
-        if (details == null) details = best;
-        return mbRelease(details, best, artist, title, detailsRetry);
+        return summary;
     }
 
     private static JSONObject mbRelease(JSONObject details, JSONObject best, String artist, String title,
@@ -561,10 +611,6 @@ final class Metadata {
         return data;
     }
 
-    private static JSONObject coverArt(String entity, String id) throws IOException, JSONException {
-        return coverArt(entity, id, Metadata::json);
-    }
-
     private static JSONObject coverArt(String entity, String id, CatalogRequest request) throws IOException, JSONException {
         if (!mbid(id)) return null;
         JSONArray list = array(request.read(CAA + entity + "/" + id, ""), "images");
@@ -587,9 +633,9 @@ final class Metadata {
         return null;
     }
 
-    private static JSONObject discogs(String artist, String title, String token)
+    private static JSONObject discogs(String artist, String title, String token, CatalogRequest request)
             throws IOException, JSONException {
-        JSONArray search = array(json(DISCOGS + "database/search?type=release&per_page=20&artist="
+        JSONArray search = array(request.read(DISCOGS + "database/search?type=release&per_page=20&artist="
                 + encode(searchArtist(artist)) + "&release_title=" + encode(title), token), "results");
         List<Long> candidates = new ArrayList<>();
         for (int i = 0; i < search.length() && candidates.size() < 4; i++) {
@@ -605,7 +651,7 @@ final class Metadata {
             }
         }
         for (Long id : candidates) {
-            JSONObject details = json(DISCOGS + "releases/" + id, token);
+            JSONObject details = request.read(DISCOGS + "releases/" + id, token);
             if (details == null || !exact(title, details.optString("title"))
                     || !artistExact(artist, credit(details.optJSONArray("artists"), false, false))) continue;
             return discogsRelease(details, artist, title, id);
@@ -649,13 +695,21 @@ final class Metadata {
         }
     }
 
-    private static JSONObject itunes(String artist, String title, boolean needTracks)
+    // Show clearly marked digital editions for manual confirmation, never import an
+    // alternate digital track list in the unattended physical-album lookup.
+    static boolean sameDigitalEditionFamily(String title, String candidate) {
+        String base = candidate.replaceFirst(
+                "(?i)\\s*[\\[(](?:bonus track version|deluxe (?:edition|version)|expanded edition)[\\])]\\s*$", "");
+        return !base.equals(candidate) && exact(title, base);
+    }
+
+    private static JSONObject itunes(String artist, String title, boolean needTracks, CatalogRequest request)
             throws IOException, JSONException {
         String local = Locale.getDefault().getCountry().toUpperCase(Locale.ROOT);
         String[] countries = local.matches("[A-Z]{2}") && !"US".equals(local)
                 ? new String[]{local, "US"} : new String[]{"US"};
         for (String country : countries) {
-            JSONArray results = array(json(ITUNES + "search?media=music&entity=album&limit=25&country="
+            JSONArray results = array(request.read(ITUNES + "search?media=music&entity=album&limit=25&country="
                     + country + "&term=" + encode(searchArtist(artist) + " " + title), ""), "results");
             for (int i = 0; i < results.length(); i++) {
                 JSONObject row = results.optJSONObject(i);
@@ -670,7 +724,7 @@ final class Metadata {
                 put(result, "itunesUrl", link);
                 if (needTracks) {
                     try {
-                        merge(result, itunesTracks(id, country, Metadata::json));
+                        merge(result, itunesTracks(id, country, request));
                     } catch (IOException | JSONException e) {
                         result.put("retry", true);
                     }
@@ -871,7 +925,9 @@ final class Metadata {
                     continue;
                 }
                 if (status != 200) {
-                    if (status == 408 || status == 429 || status >= 500)
+                    if (status == 403)
+                        pause(host, 120_000);
+                    else if (status == 408 || status == 429 || status >= 500)
                         pause(host, cooldownMs(status, c.getHeaderField("Retry-After")));
                     throw new IOException("Musikkatalog antwortet mit HTTP " + status + ".");
                 }

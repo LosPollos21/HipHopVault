@@ -109,6 +109,53 @@ public final class CatalogSearchTest {
         assertEquals(RELEASE_B, details.getString("musicBrainzReleaseId"));
     }
 
+    @Test public void previewShowsLabeledDigitalEditionWithoutClaimingAnExactPhysicalMatch() throws Exception {
+        assertTrue(Metadata.sameDigitalEditionFamily("Curtis", "Curtis (Bonus Track Version)"));
+        assertTrue(Metadata.sameDigitalEditionFamily("Curtis", "Curtis [Deluxe Edition]"));
+        assertFalse(Metadata.sameDigitalEditionFamily("Curtis", "Curtis (Tribute)"));
+        assertFalse(Metadata.sameDigitalEditionFamily("Curtis", "Other Curtis (Bonus Track Version)"));
+        List<JSONObject> choices = Metadata.searchCandidates("50 Cent", "Curtis", null, "", (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org")) return releases();
+            return new JSONObject().put("results", new JSONArray().put(new JSONObject()
+                    .put("artistName", "50 Cent").put("collectionName", "Curtis (Bonus Track Version)")
+                    .put("collectionId", 42)));
+        });
+        assertEquals(1, choices.size());
+        assertEquals("Digital", choices.get(0).getString("format"));
+        assertEquals("Curtis (Bonus Track Version)", choices.get(0).getString("title"));
+    }
+
+    @Test public void coverOnlyLookupDoesNotRepeatTrackRequestsOrContactOtherStores() throws Exception {
+        JSONObject existing = new JSONObject().put("year", "1994").put("label", "Fixture")
+                .put("format", "CD").put("tracks", new JSONArray().put("Original"));
+        var calls = new java.util.ArrayList<String>();
+        JSONObject found = Metadata.lookup("2Pac", "Album", "example-token", existing, null, (url, token) -> {
+            calls.add(url);
+            if (url.contains("/release/?")) return releases(release(RELEASE_A, "2Pac", "Album", UPC, "US", "CD"));
+            assertEquals("https://coverartarchive.org/release/" + RELEASE_A, url);
+            return new JSONObject().put("images", new JSONArray().put(new JSONObject().put("front", true)
+                    .put("thumbnails", new JSONObject().put("1200", "https://archive.org/example.jpg"))));
+        });
+        assertEquals(2, calls.size());
+        assertEquals(1200, found.getInt("coverPixels"));
+        assertFalse(found.optBoolean("retry"));
+        assertEquals("Original", existing.getJSONArray("tracks").getString(0));
+    }
+
+    @Test public void completeAlbumDoesNotUseTheNetworkAndAProviderOutageIsNamed() throws Exception {
+        JSONObject album = new JSONObject().put("year", "1994").put("label", "Fixture")
+                .put("format", "CD").put("tracks", "Original").put("cover", "data:image/jpeg;base64,xxx");
+        assertNotNull(Metadata.lookup("2Pac", "Album", "", album, null, (url, token) -> {
+            fail("Already complete, no requests needed"); return null;
+        }));
+        Metadata.CatalogUnavailable failure = assertThrows(Metadata.CatalogUnavailable.class,
+                () -> Metadata.lookup("2Pac", "Album", "", null, null, (url, token) -> {
+                    if (url.startsWith("https://musicbrainz.org")) throw new IOException("Fixture unavailable");
+                    return new JSONObject().put("results", new JSONArray());
+                }));
+        assertEquals("MusicBrainz", failure.sources);
+    }
+
     @Test public void validatesBarcodesAndBoundsCooldown() throws Exception {
         assertEquals("4006381333931", Metadata.normalizeBarcode("4 006381 333931"));
         assertEquals("96385074", Metadata.normalizeBarcode("96385074"));

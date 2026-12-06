@@ -2,6 +2,11 @@
 
 Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Tape). Nur der Branch `vault-2.0` enthält diese Version. Die ZIP-Dateien der früheren Versionen sind unveränderte Archive.
 
+## Neuerung in 2.1.1
+
+- Ein gemeinsamer gespeicherter Hintergrundlauf arbeitet neue Aufträge ab, während Wiederholungen warten. Offene Aufträge aus 2.1 bleiben erhalten; ein bereits gespeichertes Album muss nicht erneut importiert werden.
+- Die Ergänzung fragt nur noch fehlende Angaben ab, überspringt unnötige Detailaufrufe und nennt vorübergehend nicht erreichbare Quellen. Kataloglimits und vorhandene Angaben bleiben unverändert.
+
 ## Neu in 2.1
 
 - Die Sammlungssuche priorisiert genaue Treffer, versteht Varianten wie 2 Pac / 2Pac / Tupac und versucht eine kleine Tippfehlerkorrektur, wenn es keine genauen Treffer gibt. Auch Titelliste, Pressung, Format und Barcode sind durchsuchbar.

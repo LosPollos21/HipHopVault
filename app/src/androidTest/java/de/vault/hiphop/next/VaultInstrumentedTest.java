@@ -171,6 +171,50 @@ public final class VaultInstrumentedTest {
         }
     }
 
+    @Test public void persistentQueueDrainsMoreThanOneAndroidSchedulerWindowWithScreenOff() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        String fixture = "Queue fixture " + System.nanoTime();
+        long[] ids = new long[36], albums = new long[ids.length];
+        PowerManager power = context.getSystemService(PowerManager.class);
+        try {
+            for (int i = 0; i < ids.length; i++) {
+                String title = "Fixture " + i;
+                albums[i] = appStore.save(new JSONObject().put("artist", fixture).put("title", title));
+                ids[i] = appStore.queue(0, fixture, title);
+            }
+            shell("input keyevent KEYCODE_SLEEP");
+            long screenDeadline = SystemClock.elapsedRealtime() + 10_000;
+            while (power.isInteractive() && SystemClock.elapsedRealtime() < screenDeadline) SystemClock.sleep(150);
+            assertFalse(power.isInteractive());
+            VaultJobs.schedule(context);
+            long deadline = SystemClock.elapsedRealtime() + 45_000;
+            while (SystemClock.elapsedRealtime() < deadline
+                    && !"duplicate".equals(appStore.readJob(ids[ids.length - 1]).optString("status"))) SystemClock.sleep(200);
+            for (long id : ids) assertEquals("duplicate", appStore.readJob(id).optString("status"));
+            assertFalse(power.isInteractive());
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP");
+            for (long album : albums) if (album > 0) appStore.delete(album);
+        }
+    }
+
+    @Test public void retryWaitDoesNotBlockFreshJobsAndInterruptedJobsKeepTheirAttempt() throws Exception {
+        long retry = store.queue(0, "Held", "Retry fixture");
+        assertTrue(store.begin(retry));
+        store.state(retry, "retry", "Provider paused", false);
+        long fresh = store.queue(0, "New", "Fresh fixture");
+        long running = store.queue(0, "Interrupted", "Resume fixture");
+        assertTrue(store.begin(running));
+        store.recoverInterrupted();
+        assertEquals(0, store.readJob(running).getInt("attempts"));
+        assertEquals("pending", store.readJob(running).getString("status"));
+        long now = System.currentTimeMillis();
+        QueueWorker.Plan first = QueueWorker.plan(store.queueEntries(), now, 3);
+        assertEquals(java.util.Arrays.asList(fresh, running), first.ready());
+        assertTrue(first.delayMs() > 0 && first.delayMs() <= 60_000);
+        assertTrue(QueueWorker.plan(store.queueEntries(), now + 61_000, 3).ready().contains(retry));
+    }
+
     @Test public void importsLegacyArrayAndEnvelopeWithoutOverwriting() throws Exception {
         String legacy="{\"version\":1,\"albums\":[{\"id\":\"old-1\",\"artist\":\"Nas\",\"title\":\"Illmatic\",\"format\":\"CD\",\"year\":\"1994\",\"tracks\":\"N.Y. State of Mind\",\"favorite\":true}]}";
         assertEquals(1,store.importJson(legacy).getInt("added"));

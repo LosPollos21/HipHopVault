@@ -13,10 +13,9 @@ public final class AlbumWorker extends Worker {
     public AlbumWorker(@NonNull Context context,@NonNull WorkerParameters parameters){super(context,parameters);}
 
     @NonNull @Override public Result doWork(){
-        long id=getInputData().getLong("jobId",0);
-        Context context=getApplicationContext();
-        return process(new VaultStore(context),id,
-                (artist,title)->Metadata.lookup(artist,title,VaultJobs.discogsToken(context)),this::isStopped);
+        // A 2.0/2.1 WorkManager request may survive an APK update. The persistent
+        // SQLite record is recovered by the new queue, not executed twice.
+        return Result.success();
     }
 
     interface Lookup { JSONObject find(String artist,String title) throws IOException,JSONException; }
@@ -46,15 +45,23 @@ public final class AlbumWorker extends Worker {
             return retry&&again?Result.retry():Result.success();
         } catch(IOException | JSONException e) {
             if(stopped.getAsBoolean())return Result.retry();
+            String cause = e instanceof Metadata.CatalogUnavailable unavailable
+                    ? unavailable.sources + ": vorübergehend nicht erreichbar."
+                    : "Quelle vorübergehend nicht erreichbar.";
             if(again) {
-                db.state(id,"retry","Quelle vorübergehend nicht erreichbar. Erneuter Versuch folgt.",false);
+                db.state(id,"retry",cause + " Erneuter Versuch folgt.",false);
                 return Result.retry();
             }
             if(previous!=null){
+                try {
+                    previous.put("retry", true);
+                    if (e instanceof Metadata.CatalogUnavailable unavailable)
+                        previous.put("retrySources", unavailable.sources);
+                } catch (JSONException ignored) { }
                 db.finish(job,previous,false);
                 return Result.success();
             }
-            db.state(id,"failed","Quelle nicht erreichbar. Du kannst den Auftrag erneut starten.",true);
+            db.state(id,"failed",cause + " Du kannst den Auftrag erneut starten.",true);
             return Result.failure();
         } catch(IllegalArgumentException e) {
             db.state(id,"failed","Gefundene Angaben konnten nicht gespeichert werden.",true);
@@ -66,6 +73,9 @@ public final class AlbumWorker extends Worker {
         if(old==null)return fresh;
         Metadata.merge(old,fresh);
         old.put("retry",retry);
+        if (fresh != null && fresh.has("retrySources"))
+            old.put("retrySources", fresh.optString("retrySources"));
+        else old.remove("retrySources");
         return old;
     }
 }

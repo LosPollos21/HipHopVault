@@ -191,7 +191,28 @@ public final class VaultStore {
         return v.toString().trim().isEmpty();
     }
 
-    public List<JSONObject> jobs() { return readJobs("WHERE id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 200) ORDER BY id DESC"); }
+    static final int JOB_DETAIL_LIMIT = 80;
+    record JobSnapshot(int total, int open, List<JSONObject> details) {
+        String fingerprint() { return total + ":" + open + ":" + details; }
+    }
+
+    JobSnapshot jobSnapshot() {
+        // Count and select from one database snapshot, without counting only the displayed rows.
+        String sql = "WITH stats AS (SELECT COUNT(*) AS total, COUNT(active_key) AS open FROM jobs), " +
+                "details AS (SELECT *, CASE status WHEN 'running' THEN 0 WHEN 'retry' THEN 1 " +
+                "WHEN 'pending' THEN 2 ELSE 3 END AS priority FROM jobs " +
+                "ORDER BY priority, updated DESC, id DESC LIMIT " + JOB_DETAIL_LIMIT + ") " +
+                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open " +
+                "FROM stats s LEFT JOIN details d ON 1=1 ORDER BY d.priority,d.updated DESC,d.id DESC";
+        var details = new ArrayList<JSONObject>();
+        try (Cursor c = database.getReadableDatabase().rawQuery(sql, null)) {
+            if (!c.moveToFirst()) throw new IllegalStateException("Missing job counts");
+            int total = c.getInt(7), open = c.getInt(8);
+            do { if (!c.isNull(0)) details.add(job(c)); } while (c.moveToNext());
+            return new JobSnapshot(total, open, details);
+        }
+    }
+
     List<JSONObject> unfinished() { return readJobs("WHERE active_key IS NOT NULL ORDER BY id"); }
 
     private List<JSONObject> readJobs(String clause) {

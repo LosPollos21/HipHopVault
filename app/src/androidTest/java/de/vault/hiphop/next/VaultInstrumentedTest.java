@@ -150,6 +150,34 @@ public final class VaultInstrumentedTest {
         assertEquals("Erstpressung",saved.getString("notes"));
     }
 
+    @Test public void reportsWholeQueueAndShowsOldRunningJobsBeforeTheListLimit() throws Exception {
+        VaultStore.JobSnapshot empty = store.jobSnapshot();
+        assertEquals(0, empty.total());
+        assertEquals(0, empty.open());
+        assertTrue(empty.details().isEmpty());
+
+        long oldest = store.queue(0, "Fixture", "Oldest");
+        long retry = store.queue(0, "Fixture", "Retry");
+        for (int i = 0; i < 250; i++) store.queue(0, "Fixture", "Album " + i);
+        assertTrue(store.begin(oldest));
+        store.state(retry, "retry", "Fixture temporary failure", false);
+
+        VaultStore.JobSnapshot active = store.jobSnapshot();
+        assertEquals(252, active.total());
+        assertEquals(252, active.open());
+        assertEquals(VaultStore.JOB_DETAIL_LIMIT, active.details().size());
+        assertEquals(oldest, active.details().get(0).getLong("id"));
+        assertEquals("running", active.details().get(0).getString("status"));
+        assertEquals(retry, active.details().get(1).getLong("id"));
+
+        store.state(oldest, "complete", "Fixture success", true);
+        VaultStore.JobSnapshot after = store.jobSnapshot();
+        assertEquals(252, after.total());
+        assertEquals(251, after.open());
+        assertEquals(retry, after.details().get(0).getLong("id"));
+        assertNotEquals(active.fingerprint(), after.fingerprint());
+    }
+
     @Test public void terminalNoMatchDoesNotCreateAnAlbum() throws Exception {
         long job=store.queue(0,"No Example","Nothing");
         AlbumWorker.process(store,job,(a,t)->null,()->false);

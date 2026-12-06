@@ -48,6 +48,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -80,7 +81,8 @@ public final class MainActivity extends Activity {
     private EditText search;
     private ListView list;
     private AlbumAdapter adapter;
-    private List<JSONObject> albums = new ArrayList<>(), jobs = new ArrayList<>();
+    private List<JSONObject> albums = new ArrayList<>();
+    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, Collections.emptyList());
     private boolean foreground, querying;
     private int filter;
     private String jobFingerprint;
@@ -217,8 +219,8 @@ public final class MainActivity extends Activity {
         querying = true;
         String old = jobFingerprint;
         async(() -> {
-            List<JSONObject> currentJobs = store.jobs();
-            String newFingerprint = currentJobs.toString();
+            VaultStore.JobSnapshot currentJobs = store.jobSnapshot();
+            String newFingerprint = currentJobs.fingerprint();
             List<JSONObject> currentAlbums = force || !newFingerprint.equals(old) ? store.albums() : null;
             ui(() -> {
                 querying = false;
@@ -364,38 +366,27 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private static boolean active(JSONObject job) {
-        String status = job.optString("status");
-        return "pending".equals(status) || "running".equals(status) || "retry".equals(status);
-    }
-
     private void renderJobsButton() {
-        int n = 0;
-        for (JSONObject j : jobs) if (active(j)) n++;
+        int n = jobs.open();
         jobsButton.setText(n == 0 ? "Aufträge" : "Aufträge · " + n);
     }
 
     private String jobFingerprintRendered;
     private void renderJobsPanel() {
         if (jobPanel == null) return;
-        String snapshot = jobs.toString();
+        String snapshot = jobs.fingerprint();
         if (snapshot.equals(jobFingerprintRendered)) return;
         jobFingerprintRendered = snapshot;
         jobPanel.removeAllViews();
-        if (jobs.isEmpty()) {
+        if (jobs.total() == 0) {
             jobPanel.addView(label("Noch keine Aufträge.", 15, MUTED));
             return;
         }
-        int open = 0;
-        for (JSONObject j : jobs) if (active(j)) open++;
-        jobPanel.addView(label(jobs.size() + " GESAMT  /  " + open + " OFFEN", 11, GOLD));
-        List<JSONObject> displayed = new ArrayList<>(jobs);
-        displayed.sort((a, b) -> {
-            int byActive = Boolean.compare(active(b), active(a));
-            return byActive != 0 ? byActive : Long.compare(b.optLong("id"), a.optLong("id"));
-        });
-        if (displayed.size() > 80) add(jobPanel, label("Die 80 wichtigsten bzw. neuesten Aufträge werden angezeigt.", 13, MUTED), 6);
-        for (JSONObject j : displayed.subList(0, Math.min(80, displayed.size()))) {
+        jobPanel.addView(label(jobs.total() + " GESAMT  /  " + jobs.open() + " OFFEN", 11, GOLD));
+        if (jobs.total() > VaultStore.JOB_DETAIL_LIMIT)
+            add(jobPanel, label("Bis zu " + VaultStore.JOB_DETAIL_LIMIT
+                    + " Aufträge. Laufende und zur Wiederholung vorgemerkte Aufträge stehen oben.", 13, MUTED), 6);
+        for (JSONObject j : jobs.details()) {
             LinearLayout card = column();
             card.setPadding(dp(13), dp(12), dp(13), dp(12));
             card.setBackground(surface(PANEL, 12, LINE));

@@ -51,6 +51,17 @@ jobs:
       - name: Unit tests, lint and debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
+      - name: Check out the installed 2.0.0 baseline for upgrade testing
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: fe0a0cbd870c6666a3a5a667c98762dadea6ce1f
+          path: .vault-upgrade-base
+          persist-credentials: false
+
+      - name: Build the baseline debug APK
+        working-directory: .vault-upgrade-base
+        run: gradle --no-daemon :app:assembleDebug
+
       - name: Android instrumentation on API 35
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
@@ -60,7 +71,9 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 900
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim -camera-back none
-          script: gradle --no-daemon :app:connectedDebugAndroidTest
+          script: |
+            python3 .github/scripts/check-upgrade.py .vault-upgrade-base/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+            gradle --no-daemon :app:connectedDebugAndroidTest
 
       - name: Require unit and device tests to have run
         run: |
@@ -149,7 +162,9 @@ jobs:
           unset VAULT_KEYSTORE_BASE64
           gradle --no-daemon :app:assembleRelease
           APK=app/build/outputs/apk/release/app-release.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          CERT_REPORT="$RUNNER_TEMP/vault-certificate.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK" | tee "$CERT_REPORT"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 3ffb20ce90d57e62d5586c215c389c663a6526bf62c33d3c2f0b09ca46faf645' "$CERT_REPORT"
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep -F "package: name='de.vault.hiphop.vault20'"
           mkdir -p dist
           cp "$APK" dist/HipHopVault-2.0.apk

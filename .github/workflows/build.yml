@@ -21,11 +21,17 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Separate Test-App vorbereiten
+        working-directory: projekt
+        run: |
+          sed -i "s/applicationId 'de.vault.hiphop'/applicationId 'de.vault.hiphop.next'/; s/versionCode 15/versionCode 20/; s/versionName '1.5'/versionName '2.0-preview'/" app/build.gradle
+          sed -i 's/android:label="Hip-Hop Vault"/android:label="Hip-Hop Vault 2.0"/' app/src/main/AndroidManifest.xml
+          grep -q "applicationId 'de.vault.hiphop.next'" app/build.gradle
       - name: APK erstellen
         working-directory: projekt
         run: gradle assembleDebug
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HipHopVault-apk
+          name: HipHopVault-2.0-Test-apk
           path: projekt/app/build/outputs/apk/debug/*.apk

@@ -20,8 +20,8 @@ android {
         applicationId 'de.vault.hiphop.vault20'
         minSdk 26
         targetSdk 35
-        versionCode 22
-        versionName '2.0.1'
+        versionCode 23
+        versionName '2.1.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -68,6 +68,7 @@ tasks.configureEach {
 
 dependencies {
     implementation 'androidx.work:work-runtime:2.10.1'
+    implementation 'com.google.zxing:core:3.5.3'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20250107'
     androidTestImplementation 'androidx.test:core:1.6.1'

@@ -59,6 +59,76 @@ public final class VaultInstrumentedTest {
         }
     }
 
+    @Test public void searchesTheCollectionAndKeepsMatchesInCoverView() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        long wanted = appStore.save(new JSONObject().put("artist", "2 Pac").put("title", "Evidence Fixture")
+                .put("format", "Vinyl").put("wish", true));
+        long other = appStore.save(new JSONObject().put("artist", "Different").put("title", "Do Not Show Fixture"));
+        try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+            waitForText(scenario, "Do Not Show Fixture");
+            scenario.onActivity(activity -> {
+                View root = activity.findViewById(android.R.id.content);
+                android.widget.EditText query = inputField(root);
+                assertNotNull(query);
+                query.setText("tupac evidnce");
+            });
+            waitForText(scenario, "Evidence Fixture");
+            scenario.onActivity(activity -> {
+                View root = activity.findViewById(android.R.id.content);
+                assertFalse(containsText(root, "Do Not Show Fixture"));
+                View toggle = textView(root, "Cover-Raster");
+                assertNotNull(toggle);
+                assertTrue(toggle.performClick());
+            });
+            waitForText(scenario, "Evidence Fixture");
+            scenario.onActivity(activity -> {
+                View root = activity.findViewById(android.R.id.content);
+                assertFalse(containsText(root, "Do Not Show Fixture"));
+                View toggle = textView(root, "Liste anzeigen");
+                assertNotNull(toggle);
+                toggle.performClick();
+            });
+        } finally {
+            appStore.delete(wanted);
+            appStore.delete(other);
+        }
+    }
+
+    private static void waitForText(ActivityScenario<MainActivity> scenario, String expected) {
+        long deadline = SystemClock.elapsedRealtime() + 8_000;
+        java.util.concurrent.atomic.AtomicBoolean found = new java.util.concurrent.atomic.AtomicBoolean();
+        do {
+            scenario.onActivity(activity -> found.set(containsText(activity.findViewById(android.R.id.content), expected)));
+            if (found.get()) return;
+            SystemClock.sleep(120);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        fail("Text not shown: " + expected);
+    }
+
+    private static android.widget.EditText inputField(View view) {
+        if (view instanceof android.widget.EditText) return (android.widget.EditText) view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                android.widget.EditText found = inputField(group.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static View textView(View view, String text) {
+        if (view instanceof TextView && text.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = textView(group.getChildAt(i), text);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     private static boolean containsText(View view,String expected) {
         if(view instanceof TextView && expected.contentEquals(((TextView)view).getText()))return true;
         if(view instanceof ViewGroup) {
@@ -176,6 +246,40 @@ public final class VaultInstrumentedTest {
         assertEquals(251, after.open());
         assertEquals(retry, after.details().get(0).getLong("id"));
         assertNotEquals(active.fingerprint(), after.fingerprint());
+    }
+
+    @Test public void recordsAddedFieldsAcrossRetriesAndSeparatesUnchangedAlbums() throws Exception {
+        long album = store.save(new JSONObject().put("artist", "Fixture").put("title", "Changed").put("year", "2000"));
+        long job = store.queue(album, "Fixture", "Changed");
+        assertEquals(ListenableWorker.Result.retry(), AlbumWorker.process(store, job, (a, t) ->
+                new JSONObject().put("format", "Vinyl").put("retry", true), () -> false));
+        assertEquals("Vinyl", store.album(album).getString("format"));
+        assertTrue(store.readJob(job).getString("message").contains("Format"));
+        assertEquals(ListenableWorker.Result.success(), AlbumWorker.process(store, job, (a, t) -> {
+            assertEquals("", store.readJob(job).getString("message"));
+            return new JSONObject().put("tracks", new org.json.JSONArray().put("First Track"));
+        }, () -> false));
+        assertEquals("enriched", store.readJob(job).getString("status"));
+        assertTrue(store.readJob(job).getString("message").contains("Format, Titelliste"));
+        assertEquals("2000", store.album(album).getString("year"));
+        long same = store.queue(album, "Fixture", "Changed");
+        AlbumWorker.process(store, same, (a, t) -> new JSONObject().put("format", "Vinyl"), () -> false);
+        assertEquals("unchanged", store.readJob(same).getString("status"));
+        assertEquals(1, store.jobSnapshot().enriched());
+        assertEquals(1, store.jobSnapshot().unchanged());
+        assertEquals(2, store.recentResults().size());
+    }
+
+    @Test public void selectedEditionBarcodeSurvivesJsonAndWishlistMove() throws Exception {
+        long id = store.save(new JSONObject().put("artist", "Fixture").put("title", "Edition")
+                .put("barcode", "0075678268417").put("pressing", "US · 1994").put("wish", true)
+                .put("notes", "Keep this"));
+        store.save(new JSONObject().put("id", id).put("wish", false));
+        JSONObject album = new JSONObject(store.exportJson()).getJSONArray("albums").getJSONObject(0);
+        assertEquals("0075678268417", album.getString("barcode"));
+        assertEquals("US · 1994", album.getString("pressing"));
+        assertEquals("Keep this", album.getString("notes"));
+        assertFalse(album.getBoolean("wish"));
     }
 
     @Test public void terminalNoMatchDoesNotCreateAnAlbum() throws Exception {

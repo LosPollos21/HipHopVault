@@ -31,7 +31,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ListView;
+import android.widget.GridView;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -46,9 +46,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.text.Normalizer;
+import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -63,28 +64,32 @@ import javax.net.ssl.HttpsURLConnection;
 public final class MainActivity extends Activity {
     private static final int BG = 0xff101012, PANEL = 0xff19191d, PANEL2 = 0xff232328;
     private static final int GOLD = 0xffeac276, TEXT = 0xfffaf4e9, MUTED = 0xffbfb7aa, LINE = 0xff38312a;
-    private static final int IMPORT = 110, EXPORT = 111, COVER = 112;
+    private static final int IMPORT = 110, EXPORT = 111, COVER = 112, BARCODE = 113;
     private static final int MAX_BACKUP = 48 * 1024 * 1024, MAX_COVER = 5 * 1024 * 1024;
     private static final String DISCOGS_ATTRIBUTION = "Data provided by Discogs";
     private static final String DISCOGS_NOTICE = "This application uses Discogs’ API but is not affiliated with, "
             + "sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.";
-    private static final String[] FILTERS = {"Alle Einträge", "Sammlung", "Wunschliste", "Favoriten", "Vinyl", "CD", "Tape"};
+    private static final String[] FILTERS = {"Alle Einträge", "Sammlung", "Wunschliste", "Favoriten", "Vinyl", "CD", "Tape", "Ohne Cover"};
+    private static final String[] SORTS = {"Neueste zuerst", "Künstler A–Z", "Album A–Z", "Jahr (neu → alt)"};
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService data = Executors.newSingleThreadExecutor();
+    private final ExecutorService catalog = Executors.newSingleThreadExecutor();
     private final ThreadPoolExecutor art = new ThreadPoolExecutor(2, 2, 15, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(96), new ThreadPoolExecutor.DiscardOldestPolicy());
     private final LruCache<String, Bitmap> images = new LruCache<String, Bitmap>(12 * 1024 * 1024) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount() + key.length() * 2; }
     };
     private VaultStore store;
-    private TextView stats, jobsButton, empty;
+    private TextView stats, jobsButton, empty, layoutButton;
     private EditText search;
-    private ListView list;
+    private GridView list;
     private AlbumAdapter adapter;
-    private List<JSONObject> albums = new ArrayList<>();
-    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, Collections.emptyList());
+    private List<JSONObject> albums = Collections.emptyList();
+    private CollectionSearch.Index searchIndex = CollectionSearch.index(albums);
+    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, 0, 0, 0, 0, Collections.emptyList());
     private boolean foreground, querying;
-    private int filter;
+    private int filter, sort;
+    private boolean grid;
     private String jobFingerprint;
     private LinearLayout jobPanel;
     private final Runnable tick = new Runnable() {
@@ -136,10 +141,10 @@ public final class MainActivity extends Activity {
         actions.addView(button("+  Album finden", true, this::onlineDialog), weighted());
         LinearLayout.LayoutParams second = weighted();
         second.leftMargin = dp(8);
-        actions.addView(button("Manuell", false, () -> editDialog(null)), second);
+        actions.addView(button("Barcode", false, this::barcodeDialog), second);
         add(root, actions, 16);
 
-        search = field("Sammlung durchsuchen", "", false);
+        search = field("Suche: Künstler, Album, Track …", "", false);
         search.setSingleLine(true);
         search.setInputType(InputType.TYPE_CLASS_TEXT);
         search.setText(state == null ? "" : state.getString("query", ""));
@@ -169,16 +174,41 @@ public final class MainActivity extends Activity {
         jp.leftMargin = dp(8);
         options.addView(jobsButton, jp);
         add(root, options, 9);
+        LinearLayout viewOptions = row();
+        grid = getPreferences(MODE_PRIVATE).getBoolean("coverGrid", false);
+        sort = Math.max(0, Math.min(SORTS.length - 1, getPreferences(MODE_PRIVATE).getInt("albumSort", 0)));
+        layoutButton = button(grid ? "Liste anzeigen" : "Cover-Raster", false, () -> {
+            grid = !grid;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("coverGrid", grid).apply();
+            layoutButton.setText(grid ? "Liste anzeigen" : "Cover-Raster");
+            configureLayout();
+            list.setSelection(0);
+        });
+        viewOptions.addView(layoutButton, weighted());
+        Spinner sorter = spinner(SORTS);
+        sorter.setSelection(sort);
+        sorter.setContentDescription("Alben sortieren");
+        sorter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> v, View cell, int index, long id) {
+                sort = index;
+                getPreferences(MODE_PRIVATE).edit().putInt("albumSort", sort).apply();
+                renderAlbums();
+            }
+            @Override public void onNothingSelected(AdapterView<?> v) {}
+        });
+        viewOptions.addView(sorter, weighted());
+        add(root, viewOptions, 3);
+
         FrameLayout listings = new FrameLayout(this);
         LinearLayout.LayoutParams listingParams = new LinearLayout.LayoutParams(-1, 0, 1);
         listingParams.topMargin = dp(8);
         root.addView(listings, listingParams);
-        list = new ListView(this);
-        list.setDivider(null);
+        list = new GridView(this);
+        list.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         list.setClipToPadding(false);
         list.setPadding(0, 0, 0, dp(8));
         adapter = new AlbumAdapter();
-        list.setAdapter(adapter);
+        configureLayout();
         list.setOnItemClickListener((parent, view, position, id) -> detailDialog(adapter.items.get(position)));
         listings.addView(list, new FrameLayout.LayoutParams(-1, -1));
         empty = label("Sammlung wird geladen …", 15, MUTED);
@@ -205,6 +235,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
         data.shutdown();
+        catalog.shutdownNow();
         art.shutdownNow();
         super.onDestroy();
     }
@@ -222,12 +253,14 @@ public final class MainActivity extends Activity {
             VaultStore.JobSnapshot currentJobs = store.jobSnapshot();
             String newFingerprint = currentJobs.fingerprint();
             List<JSONObject> currentAlbums = force || !newFingerprint.equals(old) ? store.albums() : null;
+            CollectionSearch.Index currentIndex = currentAlbums == null ? null : CollectionSearch.index(currentAlbums);
             ui(() -> {
                 querying = false;
                 jobs = currentJobs;
                 jobFingerprint = newFingerprint;
                 if (currentAlbums != null) {
                     albums = currentAlbums;
+                    searchIndex = currentIndex;
                     renderAlbums();
                 }
                 renderJobsButton();
@@ -239,47 +272,71 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void configureLayout() {
+        list.setNumColumns(grid ? GridView.AUTO_FIT : 1);
+        list.setColumnWidth(dp(145));
+        list.setHorizontalSpacing(grid ? dp(9) : 0);
+        list.setAdapter(adapter);
+    }
+
+    private boolean visibleAlbum(JSONObject album) {
+        String format = Identity.medium(album.optString("format"));
+        return switch (filter) {
+            case 1 -> !album.optBoolean("wish");
+            case 2 -> album.optBoolean("wish");
+            case 3 -> album.optBoolean("favorite");
+            case 4 -> format.contains("vinyl") || format.equals("lp");
+            case 5 -> format.matches(".*\\bcd\\b.*") || format.equals("compact disc");
+            case 6 -> format.contains("tape") || format.contains("cassette") || format.contains("kassette");
+            case 7 -> displayedCover(album).isEmpty();
+            default -> true;
+        };
+    }
+
     private void renderAlbums() {
         if (adapter == null) return;
-        String q = normalize(search.getText().toString());
-        List<JSONObject> shown = new ArrayList<>();
-        int count = 0, wish = 0;
-        for (JSONObject album : albums) {
-            boolean wanted = album.optBoolean("wish");
-            if (wanted) wish++; else count++;
-            String format = album.optString("format").toLowerCase(Locale.ROOT);
-            boolean valid;
-            switch (filter) {
-                case 1: valid = !wanted; break;
-                case 2: valid = wanted; break;
-                case 3: valid = album.optBoolean("favorite"); break;
-                case 4: valid = format.contains("vinyl"); break;
-                case 5: valid = format.contains("cd"); break;
-                case 6: valid = format.contains("tape") || format.contains("cassette"); break;
-                default: valid = true;
-            }
-            if (!valid) continue;
-            String value = normalize(album.optString("artist") + " " + album.optString("title") + " "
-                    + album.optString("year") + " " + album.optString("label") + " " + tracks(album));
-            for (String word : q.split("\\s+")) if (!value.contains(word)) { valid = false; break; }
-            if (valid) shown.add(album);
+        String q = search.getText().toString().trim();
+        int wish = 0;
+        for (JSONObject album : albums) if (album.optBoolean("wish")) wish++;
+        int count = albums.size() - wish;
+        Comparator<JSONObject> order = null;
+        if (sort == 1 || sort == 2) {
+            Collator alpha = Collator.getInstance(Locale.GERMAN);
+            alpha.setStrength(Collator.PRIMARY);
+            String key = sort == 1 ? "artist" : "title";
+            order = Comparator.comparing((JSONObject a) -> a.optString(key), alpha)
+                    .thenComparing(a -> a.optString("title"), alpha);
+        } else if (sort == 3) {
+            order = Comparator.comparingInt((JSONObject a) -> a.optInt("year")).reversed();
         }
+        List<JSONObject> shown = searchIndex.search(q, this::visibleAlbum, order);
         stats.setText(count + " IN DER SAMMLUNG" + "   /   " + wish + " AUF DER WUNSCHLISTE");
         empty.setText(albums.isEmpty() ? "Deine Sammlung ist noch leer.\nFinde ein Album oder importiere eine JSON-Sicherung über das Menü."
-                : "Keine Alben für diese Suche oder Auswahl.");
+                : q.isEmpty() ? "Keine Alben für diese Auswahl." : "Kein Treffer für „" + q + "“.");
+        if (!q.isEmpty()) stats.append("   ·   " + shown.size() + " TREFFER");
         adapter.items = shown;
         adapter.notifyDataSetChanged();
     }
 
-    private void onlineDialog() {
+    private void onlineDialog() { onlineDialog("", ""); }
+
+    private void onlineDialog(String initialArtist, String initialTitle) {
         LinearLayout body = dialogBody();
-        body.addView(label("Gesucht wird nach Künstler und Albumtitel. Der Auftrag läuft im Hintergrund, auch wenn du die App verlässt.", 14, MUTED));
-        EditText artist = input(body, "Künstler", "", false);
-        EditText title = input(body, "Albumtitel", "", false);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Album automatisch finden")
-                .setView(scroller(body)).setNegativeButton("Abbrechen", null).setPositiveButton("Einreihen", null).create();
+        body.addView(label("Finde eine passende Ausgabe oder lass die App im Hintergrund suchen.", 14, MUTED));
+        EditText artist = input(body, "Künstler", initialArtist, false);
+        EditText title = input(body, "Albumtitel", initialTitle, false);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Album online finden")
+                .setView(scroller(body)).setNegativeButton("Abbrechen", null)
+                .setNeutralButton("Im Hintergrund", null).setPositiveButton("Ausgaben suchen", null).create();
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String a = value(artist), t = value(title);
+            if (a.isEmpty()) { artist.setError("Künstler fehlt"); return; }
+            if (t.isEmpty()) { title.setError("Albumtitel fehlt"); return; }
+            dialog.dismiss();
+            findEditions(a, t, "");
+        });
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
             String a = value(artist), t = value(title);
             if (a.isEmpty()) { artist.setError("Künstler fehlt"); return; }
             if (t.isEmpty()) { title.setError("Albumtitel fehlt"); return; }
@@ -287,19 +344,142 @@ public final class MainActivity extends Activity {
             async(() -> {
                 VaultJobs.add(getApplicationContext(), a, t);
                 ui(() -> { dialog.dismiss(); toast("Suchauftrag gespeichert."); refresh(true); });
-            }, error -> { v.setEnabled(true); toast(error instanceof IllegalArgumentException
-                    ? "Dieses Album ist bereits vorhanden oder wird gesucht." : "Der Suchauftrag konnte nicht gespeichert werden."); });
+            }, error -> { v.setEnabled(true); toast("Der Suchauftrag konnte nicht gespeichert werden."); });
+        });
+    }
+
+    private void barcodeDialog() { barcodeDialog(""); }
+
+    private void barcodeDialog(String barcode) {
+        LinearLayout body = dialogBody();
+        body.addView(label("Scanne den Strichcode auf der Rückseite oder gib die Ziffern ein.", 14, MUTED));
+        EditText code = input(body, "EAN / UPC", barcode, false);
+        code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Barcode suchen")
+                .setView(scroller(body)).setNegativeButton("Abbrechen", null)
+                .setNeutralButton("Scannen", null).setPositiveButton("Suchen", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            dialog.dismiss();
+            launch(new Intent(this, BarcodeScannerActivity.class), BARCODE);
+        });
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String gtin = BarcodeDecoder.normalizeGtin(value(code));
+            if (gtin == null || gtin.isEmpty()) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
+            dialog.dismiss();
+            findEditions("", "", gtin);
+        });
+    }
+
+    private boolean searchingCatalog;
+
+    private void findEditions(String artist, String title, String barcode) {
+        if (searchingCatalog) { toast("Eine Online-Suche läuft bereits."); return; }
+        boolean byCode = !barcode.isEmpty();
+        searchingCatalog = true;
+        AlertDialog progress = new AlertDialog.Builder(this).setTitle("Kataloge werden durchsucht")
+                .setMessage(byCode ? "Barcode: " + barcode : join(" · ", artist, title))
+                .setNegativeButton("Schließen", null).show();
+        catalog.execute(() -> {
+            try {
+                String token = VaultJobs.discogsToken(getApplicationContext());
+                List<JSONObject> results = byCode ? Metadata.searchByBarcode(barcode, token)
+                        : Metadata.searchEditions(artist, title, token);
+                ui(() -> {
+                    searchingCatalog = false;
+                    if (!progress.isShowing()) return;
+                    progress.dismiss();
+                    showEditions(results, artist, title, barcode);
+                });
+            } catch (Exception error) {
+                ui(() -> {
+                    searchingCatalog = false;
+                    if (!progress.isShowing()) return;
+                    progress.dismiss();
+                    noEditions(artist, title, barcode, true);
+                });
+            }
+        });
+    }
+
+    private void noEditions(String artist, String title, String barcode, boolean failed) {
+        new AlertDialog.Builder(this).setTitle(failed ? "Katalog vorübergehend nicht erreichbar" : "Keine passende Ausgabe gefunden")
+                .setMessage(failed ? "Die Online-Suche konnte nicht vollständig ausgeführt werden."
+                        : "Prüfe die Eingabe oder lege die Ausgabe manuell an.")
+                .setNegativeButton("Schließen", null).setNeutralButton("Manuell", (d, w) -> {
+                    JSONObject seed = new JSONObject();
+                    try { seed.put("artist", artist).put("title", title).put("barcode", barcode); }
+                    catch (org.json.JSONException ignored) { }
+                    editDialog(null, seed);
+                }).setPositiveButton("Eingabe ändern", (d, w) -> {
+                    if (barcode.isEmpty()) onlineDialog(artist, title); else barcodeDialog(barcode);
+                }).show();
+    }
+
+    private void showEditions(List<JSONObject> results, String artist, String title, String barcode) {
+        if (results.isEmpty()) { noEditions(artist, title, barcode, false); return; }
+        LinearLayout body = dialogBody();
+        body.addView(label("Wähle die Ausgabe, die zu deiner Platte oder CD passt. Gespeichert wird erst nach Bestätigung.", 14, MUTED));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Passende Ausgaben")
+                .setView(scroller(body)).setNegativeButton("Schließen", null).create();
+        for (JSONObject candidate : results) {
+            String attribution = discogsUrl(candidate);
+            String current = "";
+            for (JSONObject saved : albums) {
+                if (Identity.albumKey(saved.optString("artist"), saved.optString("title")).equals(
+                        Identity.albumKey(candidate.optString("artist"), candidate.optString("title")))) {
+                    current = join(" · ", saved.optBoolean("wish") ? "Auf der Wunschliste" : "Schon in deiner Sammlung", saved.optString("format"));
+                    if (!saved.optBoolean("wish")) break;
+                }
+            }
+            String caption = join(" · ", candidate.optString("format"), candidate.optString("year"),
+                    candidate.optString("country"), candidate.optString("label"), candidate.optString("pressing"));
+            String heading = join(" · ", candidate.optString("artist"), candidate.optString("title"));
+            LinearLayout tile = column();
+            tile.setBackground(surface(PANEL, 12, LINE));
+            tile.setPadding(dp(9), dp(6), dp(9), dp(8));
+            add(tile, button(heading, false, () -> {
+                dialog.dismiss();
+                loadSelectedEdition(candidate);
+            }), 0);
+            if (!caption.isEmpty()) add(tile, label(caption, 13, MUTED), 3);
+            if (!current.isEmpty()) add(tile, label(current, 13, GOLD), 3);
+            if (!attribution.isEmpty()) link(tile, DISCOGS_ATTRIBUTION, attribution);
+            else add(tile, label(candidate.optString("source"), 12, MUTED), 4);
+            add(body, tile, 8);
+        }
+        dialog.show();
+    }
+
+    private void loadSelectedEdition(JSONObject candidate) {
+        if (searchingCatalog) { editDialog(null, candidate); return; }
+        searchingCatalog = true;
+        AlertDialog progress = new AlertDialog.Builder(this).setTitle("Ausgabe wird geladen")
+                .setMessage("Titelliste und Cover werden geladen, falls verfügbar.")
+                .setNegativeButton("Ohne Details fortfahren", (d, w) -> editDialog(null, candidate)).show();
+        catalog.execute(() -> {
+            JSONObject selected = candidate;
+            try { selected = Metadata.editionDetails(candidate, VaultJobs.discogsToken(getApplicationContext())); }
+            catch (Exception ignored) { /* The selected edition can still be saved. */ }
+            JSONObject edition = selected == null ? candidate : selected;
+            ui(() -> {
+                searchingCatalog = false;
+                if (!progress.isShowing()) return;
+                progress.dismiss();
+                editDialog(null, edition);
+            });
         });
     }
 
     private void showMenu() {
-        String[] options = {"Fehlende Albumdaten ergänzen", "JSON importieren", "JSON exportieren", "Discogs-Token einstellen", "Über Hip-Hop Vault 2.0"};
+        String[] options = {"Album manuell hinzufügen", "Fehlende Albumdaten ergänzen", "JSON importieren", "JSON exportieren", "Discogs-Token einstellen", "Über Hip-Hop Vault 2.0"};
         new AlertDialog.Builder(this).setTitle("Dein Vault").setItems(options, (d, choice) -> {
             switch (choice) {
-                case 0: enrichDialog(); break;
-                case 1: chooseImport(); break;
-                case 2: chooseExport(); break;
-                case 3: tokenDialog(); break;
+                case 0: editDialog(null); break;
+                case 1: enrichDialog(); break;
+                case 2: chooseImport(); break;
+                case 3: chooseExport(); break;
+                case 4: tokenDialog(); break;
                 default:
                     new AlertDialog.Builder(this).setTitle("Hip-Hop Vault 2.0")
                             .setMessage("Diese App hat einen eigenen Speicher. Deine alte App und ihre Sammlung bleiben unverändert.\n\n"
@@ -386,28 +566,48 @@ public final class MainActivity extends Activity {
         if (jobs.total() > VaultStore.JOB_DETAIL_LIMIT)
             add(jobPanel, label("Bis zu " + VaultStore.JOB_DETAIL_LIMIT
                     + " Aufträge. Laufende und zur Wiederholung vorgemerkte Aufträge stehen oben.", 13, MUTED), 6);
-        for (JSONObject j : jobs.details()) {
-            LinearLayout card = column();
-            card.setPadding(dp(13), dp(12), dp(13), dp(12));
-            card.setBackground(surface(PANEL, 12, LINE));
-            String status = j.optString("status");
-            int attempts = j.optInt("attempts");
-            String name = join(" · ", j.optString("artist"), j.optString("title"));
-            card.addView(label(name.isEmpty() ? "Album" : name, 15, TEXT));
-            String display = statusText(status);
-            if (attempts > 0) display += " · " + attempts + (attempts == 1 ? " Versuch" : " Versuche");
-            add(card, label(display, 13, GOLD), 4);
-            String message = j.optString("message").trim();
-            if (!message.isEmpty()) add(card, label(message, 13, MUTED), 3);
-            if ("failed".equals(status) || "not_found".equals(status)) {
-                Button retry = button("Erneut versuchen", false, () -> async(() -> {
-                    VaultJobs.retry(getApplicationContext(), j.optLong("id"));
-                    ui(() -> { toast("Auftrag erneut eingereiht."); refresh(true); });
-                }, e -> toast("Der Auftrag konnte nicht erneut eingereiht werden.")));
-                add(card, retry, 6);
-            }
-            add(jobPanel, card, 8);
+        int other = jobs.total() - jobs.open() - jobs.enriched() - jobs.unchanged() - jobs.noMatch() - jobs.failed();
+        add(jobPanel, label(jobs.enriched() + " ergänzt · " + jobs.unchanged() + " unverändert · "
+                + jobs.noMatch() + " ohne Treffer · " + jobs.failed() + " nicht abgeschlossen"
+                + (other > 0 ? " · " + other + " weitere beendet" : ""), 13, MUTED), 7);
+        if (jobs.total() > jobs.open()) add(jobPanel, button("Letzte Ergebnisse", false, this::resultsDialog), 7);
+        for (JSONObject j : jobs.details()) add(jobPanel, jobCard(j), 8);
+    }
+
+    private void resultsDialog() {
+        async(() -> {
+            List<JSONObject> results = store.recentResults();
+            ui(() -> {
+                LinearLayout body = dialogBody();
+                if (results.isEmpty()) add(body, label("Noch keine Ergebnisse.", 14, MUTED), 4);
+                for (JSONObject j : results) add(body, jobCard(j), 8);
+                new AlertDialog.Builder(this).setTitle("Letzte Ergebnisse").setView(scroller(body))
+                        .setPositiveButton("Schließen", null).show();
+            });
+        }, error -> toast("Ergebnisse konnten nicht geladen werden."));
+    }
+
+    private LinearLayout jobCard(JSONObject j) {
+        LinearLayout card = column();
+        card.setPadding(dp(13), dp(12), dp(13), dp(12));
+        card.setBackground(surface(PANEL, 12, LINE));
+        String status = j.optString("status");
+        int attempts = j.optInt("attempts");
+        String name = join(" · ", j.optString("artist"), j.optString("title"));
+        card.addView(label(name.isEmpty() ? "Album" : name, 15, TEXT));
+        String display = statusText(status);
+        if (attempts > 0) display += " · " + attempts + (attempts == 1 ? " Versuch" : " Versuche");
+        add(card, label(display, 13, GOLD), 4);
+        String message = j.optString("message").trim();
+        if (!message.isEmpty()) add(card, label(message, 13, MUTED), 3);
+        if ("failed".equals(status) || "not_found".equals(status)) {
+            Button retry = button("Erneut versuchen", false, () -> async(() -> {
+                VaultJobs.retry(getApplicationContext(), j.optLong("id"));
+                ui(() -> { toast("Auftrag erneut eingereiht."); refresh(true); });
+            }, e -> toast("Der Auftrag konnte nicht erneut eingereiht werden.")));
+            add(card, retry, 6);
         }
+        return card;
     }
 
     private static String statusText(String status) {
@@ -416,6 +616,8 @@ public final class MainActivity extends Activity {
             case "running": return "Wird verarbeitet";
             case "retry": return "Wird automatisch wiederholt";
             case "complete": return "Abgeschlossen";
+            case "enriched": return "Album ergänzt";
+            case "unchanged": return "Keine neuen Angaben";
             case "not_found": return "Kein eindeutiger Treffer";
             case "failed": return "Nicht abgeschlossen";
             case "duplicate": return "Bereits in der Sammlung";
@@ -443,6 +645,7 @@ public final class MainActivity extends Activity {
                 album.optBoolean("wish") ? "Wunschliste" : "", album.optBoolean("favorite") ? "★ Favorit" : "");
         if (!tags.isEmpty()) add(body, label(tags, 14, MUTED), 6);
         details(body, "Pressung", album.optString("pressing"));
+        details(body, "Barcode", album.optString("barcode"));
         details(body, "Zustand", album.optString("condition"));
         details(body, "Kaufpreis", album.optString("price"));
         details(body, "Wert", album.optString("value"));
@@ -463,7 +666,25 @@ public final class MainActivity extends Activity {
                 .setView(scroller(body)).setPositiveButton("Bearbeiten", (d, w) -> editDialog(album))
                 .setNegativeButton("Schließen", null);
         dialog.setNeutralButton("Löschen", (d, w) -> confirmDelete(album));
-        dialog.show();
+        AlertDialog shown = dialog.show();
+        if (album.optBoolean("wish")) {
+            for (JSONObject owned : albums) {
+                if (!owned.optBoolean("wish") && Identity.albumKey(owned.optString("artist"), owned.optString("title"))
+                        .equals(Identity.albumKey(album.optString("artist"), album.optString("title")))) {
+                    add(body, label("Schon in deiner Sammlung: " + join(" · ", owned.optString("format"),
+                            owned.optString("pressing"), owned.optString("year")), 14, GOLD), 10);
+                }
+            }
+            add(body, button("Als gekauft markieren", true, () -> new AlertDialog.Builder(this)
+                    .setTitle("In die Sammlung verschieben?")
+                    .setMessage("Notizen und Angaben zu dieser Ausgabe bleiben erhalten.")
+                    .setNegativeButton("Abbrechen", null).setPositiveButton("Verschieben", (d, w) -> async(() -> {
+                        store.save(new JSONObject().put("id", album.getLong("id")).put("wish", false));
+                        ui(() -> { shown.dismiss(); toast("In deine Sammlung verschoben."); refresh(true); });
+                    }, error -> toast(error instanceof IllegalArgumentException
+                            ? "Diese Ausgabe ist schon in deiner Sammlung." : "Eintrag konnte nicht verschoben werden.")))
+                    .show()), 10);
+        }
     }
 
     private void details(LinearLayout body, String key, String value) {
@@ -501,12 +722,14 @@ public final class MainActivity extends Activity {
                 }, error -> toast("Album konnte nicht gelöscht werden."))).show();
     }
 
-    private void editDialog(JSONObject original) {
-        JSONObject old = original == null ? new JSONObject() : original;
+    private void editDialog(JSONObject original) { editDialog(original, null); }
+
+    private void editDialog(JSONObject original, JSONObject seed) {
+        JSONObject old = original != null ? original : seed != null ? seed : new JSONObject();
         LinearLayout body = dialogBody();
-        String[] fields = {"artist", "title", "format", "year", "label", "condition", "pressing", "price", "value", "tracks", "notes", "cover"};
+        String[] fields = {"artist", "title", "format", "year", "label", "condition", "pressing", "price", "value", "tracks", "notes", "barcode", "cover"};
         String[] names = {"Künstler", "Albumtitel", "Format (Vinyl / CD / Tape)", "Jahr", "Label", "Zustand",
-                "Pressung", "Kaufpreis", "Wert", "Titelliste", "Notizen", "Cover-Link (HTTPS)"};
+                "Pressung", "Kaufpreis", "Wert", "Titelliste", "Notizen", "Barcode (EAN / UPC)", "Cover-Link (HTTPS)"};
         EditText[] cells = new EditText[fields.length];
         String[] initial = new String[fields.length];
         String oldCover = old.optString("cover");
@@ -522,6 +745,7 @@ public final class MainActivity extends Activity {
         cover = cells[cells.length - 1];
         cover.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         cells[3].setInputType(InputType.TYPE_CLASS_NUMBER);
+        cells[cells.length - 2].setInputType(InputType.TYPE_CLASS_NUMBER);
         add(body, choiceLabel, 3);
         LinearLayout artworkActions = row();
         artworkActions.addView(button("Cover-Datei", false, () -> {
@@ -545,10 +769,10 @@ public final class MainActivity extends Activity {
         CheckBox favorite = check("Als Favorit markieren", old.optBoolean("favorite"));
         add(body, wish, 8);
         add(body, favorite, 0);
-        CheckBox enrich = check("Fehlende Angaben online ergänzen", true);
+        CheckBox enrich = check("Fehlende Angaben online ergänzen", seed == null);
         if (original == null) add(body, enrich, 6);
 
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? "Album manuell hinzufügen" : "Album bearbeiten")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? (seed == null ? "Album manuell hinzufügen" : "Ausgabe übernehmen") : "Album bearbeiten")
                 .setView(scroller(body)).setNegativeButton("Abbrechen", null).setPositiveButton("Speichern", null).create();
         dialog.setOnDismissListener(d -> pendingCover = null);
         dialog.show();
@@ -561,12 +785,16 @@ public final class MainActivity extends Activity {
                 return;
             }
             String finalCover = url.isEmpty() ? chosenCover[0] : url;
-            JSONObject patch = new JSONObject();
+            JSONObject patch;
             try {
+                patch = seed == null ? new JSONObject() : new JSONObject(seed.toString());
+                patch.remove("id");
                 if (original != null) patch.put("id", old.getLong("id"));
                 for (int i = 0; i < fields.length - 1; i++) {
                     String edited = value(cells[i]);
-                    if (original == null || !edited.equals(initial[i].trim())) patch.put(fields[i], edited);
+                    boolean preserveTracks = seed != null && "tracks".equals(fields[i])
+                            && seed.optJSONArray("tracks") != null && edited.equals(initial[i].trim());
+                    if (!preserveTracks && (original == null || !edited.equals(initial[i].trim()))) patch.put(fields[i], edited);
                 }
                 if (!finalCover.equals(oldCover)) {
                     patch.put("cover", finalCover).put("coverSource", "").put("coverPixels", 0).put("itunesUrl", "");
@@ -618,6 +846,11 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == BARCODE) {
+            String code = result == null ? null : result.getStringExtra(BarcodeScannerActivity.EXTRA_BARCODE);
+            barcodeDialog(resultCode == RESULT_OK && code != null ? code : "");
+            return;
+        }
         if (requestCode == COVER && resultCode != RESULT_OK) pendingCover = null;
         if (resultCode != RESULT_OK || result == null || result.getData() == null) return;
         Uri uri = result.getData();
@@ -681,8 +914,8 @@ public final class MainActivity extends Activity {
             if (recycled == null) {
                 LinearLayout shell = column();
                 shell.setPadding(0, 0, 0, dp(7));
-                LinearLayout tile = row();
-                tile.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout tile = grid ? column() : row();
+                tile.setGravity(grid ? Gravity.START : Gravity.CENTER_VERTICAL);
                 tile.setPadding(dp(9), dp(9), dp(12), dp(9));
                 tile.setBackground(new RippleDrawable(ColorStateList.valueOf(0x28eac276), surface(PANEL, 15, LINE), null));
                 shell.addView(tile, new LinearLayout.LayoutParams(-1, -2));
@@ -691,14 +924,15 @@ public final class MainActivity extends Activity {
                 image.setClipToOutline(true);
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                tile.addView(image, new LinearLayout.LayoutParams(dp(62), dp(62)));
+                tile.addView(image, new LinearLayout.LayoutParams(grid ? -1 : dp(62), grid ? dp(126) : dp(62)));
                 LinearLayout caption = column();
-                LinearLayout.LayoutParams caps = new LinearLayout.LayoutParams(0, -2, 1);
-                caps.leftMargin = dp(12);
+                LinearLayout.LayoutParams caps = grid ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1);
+                if (grid) caps.topMargin = dp(7); else caps.leftMargin = dp(12);
                 tile.addView(caption, caps);
                 TextView title = label("", 17, TEXT);
                 title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                 title.setMaxLines(2);
+                if (grid) title.setMinLines(2);
                 caption.addView(title);
                 TextView artist = label("", 14, GOLD);
                 artist.setMaxLines(1);
@@ -707,6 +941,7 @@ public final class MainActivity extends Activity {
                 meta.setMaxLines(1);
                 add(caption, meta, 4);
                 TextView attribution = label(DISCOGS_ATTRIBUTION, 12, GOLD);
+                if (grid) attribution.setMaxLines(1);
                 attribution.setPaintFlags(attribution.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
                 attribution.setPadding(0, dp(4), 0, dp(4));
                 add(caption, attribution, 2);
@@ -722,9 +957,9 @@ public final class MainActivity extends Activity {
             String meta = join(" · ", album.optString("format"), album.optString("year"),
                     album.optBoolean("wish") ? "Wunschliste" : "", album.optBoolean("favorite") ? "★ Favorit" : "");
             holder.meta.setText(meta);
-            holder.meta.setVisibility(meta.isEmpty() ? View.GONE : View.VISIBLE);
+            holder.meta.setVisibility(meta.isEmpty() ? (grid ? View.INVISIBLE : View.GONE) : View.VISIBLE);
             String link = discogsUrl(album);
-            holder.attribution.setVisibility(link.isEmpty() ? View.GONE : View.VISIBLE);
+            holder.attribution.setVisibility(link.isEmpty() ? (grid ? View.INVISIBLE : View.GONE) : View.VISIBLE);
             holder.attribution.setOnClickListener(link.isEmpty() ? null : v -> openLink(Uri.parse(link)));
             holder.attribution.setFocusable(false);
             loadArt(holder.image, displayedCover(album), 192);
@@ -859,9 +1094,6 @@ public final class MainActivity extends Activity {
         return out.toByteArray();
     }
 
-    private static String normalize(String s) {
-        return Normalizer.normalize(s, Normalizer.Form.NFKD).replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT).trim();
-    }
     private static String tracks(JSONObject album) {
         JSONArray array = album.optJSONArray("tracks");
         if (array == null) return album.optString("tracks");

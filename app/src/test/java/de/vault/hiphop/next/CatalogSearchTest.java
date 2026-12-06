@@ -1,0 +1,128 @@
+package de.vault.hiphop.next;
+
+import static org.junit.Assert.*;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.io.IOException;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+public final class CatalogSearchTest {
+    private static final String RELEASE_A = "00000000-0000-0000-0000-000000000001";
+    private static final String RELEASE_B = "00000000-0000-0000-0000-000000000002";
+    private static final String RELEASE_C = "00000000-0000-0000-0000-000000000003";
+    private static final String RELEASE_GROUP = "01000000-0000-0000-0000-000000000001";
+    private static final String UPC = "012345678905";
+
+    @Test public void barcodeSearchChecksExactUpcAndKeepsBothPressings() throws Exception {
+        List<JSONObject> choices = Metadata.searchCandidates("", "", UPC, "example-token", (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/")) {
+                assertEquals("", token);
+                String query = URLDecoder.decode(url, StandardCharsets.UTF_8);
+                assertTrue(query.contains("barcode:\"" + UPC + "\""));
+                assertTrue(query.contains("barcode:\"0" + UPC + "\""));
+                return releases(
+                        release(RELEASE_A, "2Pac", "Album", "0" + UPC, "US", "CD"),
+                        release(RELEASE_B, "2Pac", "Album", UPC, "DE", "Vinyl"),
+                        release(RELEASE_C, "Other", "Album", "4006381333931", "DE", "CD"));
+            }
+            assertTrue(url.contains("api.discogs.com/database/search?type=release"));
+            assertEquals("example-token", token);
+            return new JSONObject().put("results", new JSONArray()
+                    .put(discogs(123, UPC, "2Pac - Album"))
+                    .put(discogs(463, "4006381333931", "Incorrect - Album")));
+        });
+        assertEquals(3, choices.size());
+        assertTrue(choices.stream().anyMatch(x -> RELEASE_A.equals(x.optString("musicBrainzReleaseId"))));
+        assertTrue(choices.stream().anyMatch(x -> "Vinyl".equals(x.optString("format"))));
+        assertTrue(choices.stream().anyMatch(x -> "Germany · CAT# 123".equals(x.optString("pressing"))));
+        for (JSONObject choice : choices) {
+            assertEquals(UPC, choice.getString("barcode"));
+            assertEquals("2Pac", choice.getString("artist"));
+            assertFalse(choice.has("cover"));
+        }
+    }
+
+    @Test public void titleSearchKeepsOnlyExactMatchesButAcceptsArtistSpelling() throws Exception {
+        List<JSONObject> choices = Metadata.searchCandidates("2 Pac", "Album", null, "", (url, token) -> {
+            assertTrue(URLDecoder.decode(url, StandardCharsets.UTF_8).contains("artist:\"2Pac\""));
+            return releases(release(RELEASE_A, "2Pac", "Album", UPC, "US", "CD"),
+                    release(RELEASE_B, "2Pac", "Album deluxe", UPC, "US", "CD"),
+                    release(RELEASE_C, "Other", "Album", UPC, "US", "CD"));
+        });
+        assertEquals(1, choices.size());
+        assertEquals("2Pac", choices.get(0).getString("artist"));
+        assertTrue(Metadata.artistExact("Tupac Shakur", "2Pac"));
+        assertFalse(Metadata.artistExact("2Pac feat. Dr. Dre", "2Pac"));
+    }
+
+    @Test public void candidateSearchUsesOtherCatalogDuringAnOutageButDoesNotReportFalseNegative()
+            throws Exception {
+        List<JSONObject> choices = Metadata.searchCandidates("", "", UPC, "example-token", (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/")) throw new IOException("Fixture unavailable");
+            return new JSONObject().put("results", new JSONArray().put(discogs(23, UPC, "2Pac - Album")));
+        });
+        assertEquals(1, choices.size());
+        assertEquals(23, choices.get(0).getLong("discogsReleaseId"));
+        assertThrows(IOException.class, () -> Metadata.searchCandidates("", "", UPC, "",
+                (url, token) -> { throw new IOException("Fixture unavailable"); }));
+        assertEquals(0, Metadata.searchCandidates("", "", UPC, "", (url, token) -> releases()).size());
+    }
+
+    @Test public void selectedExactEditionKeepsTracksIfItsArtworkSourceIsDown() throws Exception {
+        JSONObject candidate = new JSONObject().put("artist", "2Pac").put("title", "Album")
+                .put("format", "Vinyl").put("musicBrainzReleaseId", RELEASE_B);
+        JSONObject details = Metadata.editionDetails(candidate, "", (url, token) -> {
+            if (url.startsWith("https://coverartarchive.org/")) throw new IOException("Fixture unavailable");
+            assertTrue(url.contains("/release/" + RELEASE_B + "?"));
+            JSONObject row = release(RELEASE_B, "2Pac", "Album", UPC, "US", "CD");
+            row.getJSONArray("media").getJSONObject(0)
+                    .put("tracks", new JSONArray().put(new JSONObject().put("title", "Intro")));
+            return row;
+        });
+        assertEquals("Vinyl", details.getString("format"));
+        assertEquals("Intro", details.getJSONArray("tracks").getString(0));
+        assertFalse(candidate.has("tracks"));
+        assertEquals(RELEASE_B, details.getString("musicBrainzReleaseId"));
+    }
+
+    @Test public void validatesBarcodesAndBoundsCooldown() throws Exception {
+        assertEquals("4006381333931", Metadata.normalizeBarcode("4 006381 333931"));
+        assertEquals("96385074", Metadata.normalizeBarcode("96385074"));
+        assertEquals("", Metadata.normalizeBarcode("4006381333932"));
+        assertEquals("", Metadata.normalizeBarcode("00000000"));
+        assertThrows(IllegalArgumentException.class, () -> Metadata.searchCandidates("", "", "123", "",
+                (url, token) -> { fail("Unexpected network request"); return null; }));
+        assertEquals(30_000, Metadata.cooldownMs(429, "-10"));
+        assertEquals(30_000, Metadata.cooldownMs(503, null));
+        assertEquals(120_000, Metadata.cooldownMs(429, "120"));
+        assertEquals(300_000, Metadata.cooldownMs(429, Long.toString(Long.MAX_VALUE)));
+    }
+
+    private static JSONObject releases(JSONObject... rows) throws JSONException {
+        JSONArray array = new JSONArray();
+        for (JSONObject row : rows) array.put(row);
+        return new JSONObject().put("releases", array);
+    }
+
+    private static JSONObject release(String id, String artist, String title, String barcode,
+            String country, String format) throws JSONException {
+        return new JSONObject().put("id", id).put("title", title).put("barcode", barcode)
+                .put("artist-credit", new JSONArray().put(new JSONObject().put("name", artist)))
+                .put("status", "Official").put("date", "1998-06-15").put("country", country)
+                .put("media", new JSONArray().put(new JSONObject().put("format", format)))
+                .put("release-group", new JSONObject().put("id", RELEASE_GROUP)
+                        .put("first-release-date", "1995").put("primary-type", "Album"));
+    }
+
+    private static JSONObject discogs(long id, String barcode, String title) throws JSONException {
+        return new JSONObject().put("id", id).put("barcode", new JSONArray().put(barcode))
+                .put("title", title).put("format", new JSONArray().put("Vinyl"))
+                .put("year", "1998").put("country", "Germany").put("catno", "CAT# 123");
+    }
+}

@@ -1,10 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
     <application android:name=".VaultApp" android:label="Hip-Hop Vault 2.0"
         android:theme="@style/Theme.Vault" android:icon="@drawable/ic_vault"
         android:allowBackup="false" android:usesCleartextTraffic="false"
         android:fullBackupContent="false">
+        <activity android:name=".BarcodeScannerActivity" android:exported="false"/>
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

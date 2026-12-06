@@ -12,11 +12,13 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Objects;
 import java.util.List;
 
 public final class VaultStore {
     private static volatile Database singleton;
-    private static final String[] FIELDS = {"artist","title","year","label","format","tracks","cover",
+    private static final String[] FIELDS = {"artist","title","year","label","format","tracks","cover","barcode",
             "condition","pressing","price","value","notes","wish","favorite","source","coverSource",
             "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
     private static final String[] ENRICH = {"year","label","format","tracks","source",
@@ -192,26 +194,35 @@ public final class VaultStore {
     }
 
     static final int JOB_DETAIL_LIMIT = 80;
-    record JobSnapshot(int total, int open, List<JSONObject> details) {
-        String fingerprint() { return total + ":" + open + ":" + details; }
+    record JobSnapshot(int total, int open, int enriched, int unchanged, int noMatch, int failed,
+                       List<JSONObject> details) {
+        String fingerprint() { return total + ":" + open + ":" + enriched + ":" + unchanged + ":"
+                + noMatch + ":" + failed + ":" + details; }
     }
 
     JobSnapshot jobSnapshot() {
         // Count and select from one database snapshot, without counting only the displayed rows.
-        String sql = "WITH stats AS (SELECT COUNT(*) AS total, COUNT(active_key) AS open FROM jobs), " +
+        String sql = "WITH stats AS (SELECT COUNT(*) AS total, COUNT(active_key) AS open, " +
+                "COUNT(CASE WHEN status='enriched' THEN 1 END) AS enriched, " +
+                "COUNT(CASE WHEN status='unchanged' THEN 1 END) AS unchanged, " +
+                "COUNT(CASE WHEN status='not_found' THEN 1 END) AS no_match, " +
+                "COUNT(CASE WHEN status='failed' THEN 1 END) AS failed FROM jobs), " +
                 "details AS (SELECT *, CASE status WHEN 'running' THEN 0 WHEN 'retry' THEN 1 " +
                 "WHEN 'pending' THEN 2 ELSE 3 END AS priority FROM jobs " +
                 "ORDER BY priority, updated DESC, id DESC LIMIT " + JOB_DETAIL_LIMIT + ") " +
-                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open " +
+                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open,s.enriched,s.unchanged,s.no_match,s.failed " +
                 "FROM stats s LEFT JOIN details d ON 1=1 ORDER BY d.priority,d.updated DESC,d.id DESC";
         var details = new ArrayList<JSONObject>();
         try (Cursor c = database.getReadableDatabase().rawQuery(sql, null)) {
             if (!c.moveToFirst()) throw new IllegalStateException("Missing job counts");
-            int total = c.getInt(7), open = c.getInt(8);
+            int total = c.getInt(7), open = c.getInt(8), enriched = c.getInt(9), unchanged = c.getInt(10),
+                    noMatch = c.getInt(11), failed = c.getInt(12);
             do { if (!c.isNull(0)) details.add(job(c)); } while (c.moveToNext());
-            return new JobSnapshot(total, open, details);
+            return new JobSnapshot(total, open, enriched, unchanged, noMatch, failed, details);
         }
     }
+
+    List<JSONObject> recentResults() { return readJobs("WHERE active_key IS NULL ORDER BY updated DESC,id DESC LIMIT 50"); }
 
     List<JSONObject> unfinished() { return readJobs("WHERE active_key IS NOT NULL ORDER BY id"); }
 
@@ -264,7 +275,7 @@ public final class VaultStore {
 
     boolean begin(long id) {
         try (android.database.sqlite.SQLiteStatement statement = database.getWritableDatabase().compileStatement(
-                "UPDATE jobs SET status='running', attempts=attempts+1, updated=? WHERE active_key IS NOT NULL AND id=?")) {
+                "UPDATE jobs SET status='running', attempts=attempts+1, message='', updated=? WHERE active_key IS NOT NULL AND id=?")) {
             statement.bindLong(1,System.currentTimeMillis());
             statement.bindLong(2,id);
             return statement.executeUpdateDelete()>0;
@@ -297,6 +308,20 @@ public final class VaultStore {
         }
     }
 
+    private static final String[] CHANGE_FIELDS = {"year", "label", "format", "tracks", "cover"};
+    private static final String[] CHANGE_LABELS = {"Jahr", "Label", "Format", "Titelliste", "Cover"};
+
+    private static LinkedHashSet<String> applied(JSONObject data) {
+        var labels = new LinkedHashSet<String>();
+        JSONArray previous = data.optJSONArray("_appliedFields");
+        if (previous != null) {
+            for (String label : CHANGE_LABELS)
+                for (int i = 0; i < previous.length(); i++)
+                    if (label.equals(previous.optString(i))) labels.add(label);
+        }
+        return labels;
+    }
+
     void finish(JSONObject job, JSONObject data, boolean retry) {
         long id=job.optLong("id"), albumId=job.optLong("albumId");
         String artist=job.optString("artist"), title=job.optString("title");
@@ -315,6 +340,8 @@ public final class VaultStore {
                         Identity.albumKey(current.optString("artist"),current.optString("title")))) {
                     state(db,id,"complete","Album wurde während der Suche bearbeitet.",true);
                 } else {
+                    Object[] beforeFields = new Object[CHANGE_FIELDS.length];
+                    for (int i = 0; i < CHANGE_FIELDS.length; i++) beforeFields[i] = current.opt(CHANGE_FIELDS[i]);
                     if (albumId==0) { put(current,"artist",artist); put(current,"title",title); }
                     for (String f:ENRICH) if(missing(current,f)&&!missing(data,f)) put(current,f,data.opt(f));
                     if (!missing(data,"cover") && (missing(current,"cover") ||
@@ -343,10 +370,31 @@ public final class VaultStore {
                             }
                         }
                         if (!written) state(db,id,"duplicate","Diese Ausgabe ist bereits gespeichert.",true);
-                        else if (retry) state(db,id,"retry","Teilergebnis gespeichert. Suche wird automatisch fortgesetzt.",false);
-                        else state(db,id,"complete",data.optBoolean("retry") ?
+                        else if (albumId > 0) {
+                            var changed = applied(data);
+                            for (int i = 0; i < CHANGE_FIELDS.length; i++)
+                                if (!Objects.equals(beforeFields[i], current.opt(CHANGE_FIELDS[i])))
+                                    changed.add(CHANGE_LABELS[i]);
+                            String added = changed.isEmpty() ? "" : "Ergänzt: " + String.join(", ", changed) + ".";
+                            if (retry) {
+                                put(data, "_appliedFields", new JSONArray(changed));
+                                ContentValues saved = new ContentValues();
+                                saved.put("partial", data.toString());
+                                db.update("jobs", saved, "id=? AND active_key IS NOT NULL", args(id));
+                                state(db, id, "retry", added.isEmpty()
+                                        ? "Eine Quelle ist vorübergehend nicht erreichbar. Erneuter Versuch folgt."
+                                        : added + " Suche wird automatisch fortgesetzt.", false);
+                            } else if (!changed.isEmpty()) {
+                                state(db, id, "enriched", added + (data.optBoolean("retry")
+                                        ? " Nicht alle Quellen waren erreichbar." : ""), true);
+                            } else if (data.optBoolean("retry")) {
+                                state(db, id, "failed", "Nicht alle Quellen waren erreichbar. Keine Angaben ergänzt.", true);
+                            } else {
+                                state(db, id, "unchanged", "Keine weiteren Angaben gefunden.", true);
+                            }
+                        } else state(db,id,"complete",data.optBoolean("retry") ?
                                 "Teilergebnis gespeichert. Eine Quelle blieb vorübergehend unerreichbar." :
-                                (albumId>0?"Fehlende Angaben ergänzt, soweit verfügbar.":"Album gespeichert."),true);
+                                "Album gespeichert.",true);
                     }
                 }
             }

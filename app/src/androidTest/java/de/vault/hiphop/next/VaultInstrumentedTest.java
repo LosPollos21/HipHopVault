@@ -358,6 +358,50 @@ public final class VaultInstrumentedTest {
         assertFalse(album.getBoolean("wish"));
     }
 
+    @Test public void cancellingIsPersistentAndLateResultsCannotSaveOrRequeueAnAlbum() throws Exception {
+        long album = store.save(new JSONObject().put("artist", "Cancel fixture").put("title", "Owned")
+                .put("year", "1994").put("notes", "Keep"));
+        long active = store.queue(album, "Cancel fixture", "Owned");
+        assertTrue(store.begin(active));
+        JSONObject stale = store.readJob(active);
+        long waiting = store.queue(0, "Cancel fixture", "Waiting");
+        long retry = store.queue(0, "Cancel fixture", "Retry");
+        store.state(retry, "retry", "Provider paused", false);
+        long done = store.queue(0, "Cancel fixture", "Already finished");
+        store.state(done, "complete", "Completed", true);
+
+        assertEquals(java.util.Collections.singletonList(active), store.cancelOpen(active));
+        assertEquals(2, store.jobSnapshot().open());
+        store.finish(stale, new JSONObject().put("label", "Must not be applied"), true);
+        assertFalse(store.album(album).has("label"));
+        assertEquals("1994", store.album(album).getString("year"));
+        assertEquals("Keep", store.album(album).getString("notes"));
+        assertEquals("cancelled", store.readJob(active).getString("status"));
+
+        assertEquals(2, store.cancelOpen(0).size());
+        store.closeForTest();
+        store = new VaultStore(context, DB);
+        assertEquals(0, store.jobSnapshot().open());
+        assertEquals(3, store.jobSnapshot().cancelled());
+        assertTrue(store.queueEntries().isEmpty());
+        assertFalse(store.begin(waiting));
+        assertFalse(store.begin(retry));
+        assertEquals("complete", store.readJob(done).getString("status"));
+        long newJob = store.queue(0, "Cancel fixture", "Waiting");
+        assertNotEquals(waiting, newJob);
+        assertEquals("pending", store.readJob(newJob).getString("status"));
+    }
+
+    @Test public void abortAfterFetchingNeverCreatesANewAlbum() throws Exception {
+        long id = store.queue(0, "Cancel fixture", "Never added");
+        AlbumWorker.process(store, id, (artist, title) -> {
+            assertEquals(1, store.cancelOpen(id).size());
+            return new JSONObject().put("year", "1996");
+        }, () -> false);
+        assertTrue(store.albums().isEmpty());
+        assertEquals("cancelled", store.readJob(id).getString("status"));
+    }
+
     @Test public void terminalNoMatchDoesNotCreateAnAlbum() throws Exception {
         long job=store.queue(0,"No Example","Nothing");
         AlbumWorker.process(store,job,(a,t)->null,()->false);

@@ -98,7 +98,7 @@ public final class QueueForegroundService extends Service {
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setOnlyAlertOnce(true).setOngoing(true).setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(app)
-                .addAction(new Notification.Action.Builder(null, "Langen Suchlauf beenden", stop).build())
+                .addAction(new Notification.Action.Builder(null, "Zurück in den Hintergrund", stop).build())
                 .build();
     }
 

@@ -2,6 +2,11 @@
 
 Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Tape). Nur der Branch `vault-2.0` enthält diese Version. Die ZIP-Dateien der früheren Versionen sind unveränderte Archive.
 
+## Neuerung in 2.1.3
+
+- Unter **Aufträge** kannst du einen einzelnen Auftrag oder **alle offenen Suchen abbrechen**. Abgebrochene Aufträge bleiben als Ergebnisse sichtbar und werden nur auf Wunsch neu gestartet. Bereits gespeicherte Alben und Angaben bleiben erhalten.
+- Laufende Online-Suchen nach Titel oder Barcode lassen sich direkt im Suchfenster abbrechen. **Zurück in den Hintergrund** beendet dagegen nur den sichtbaren langen Lauf, ohne Aufträge abzubrechen.
+
 ## Neuerung in 2.1.2
 
 - **Aufträge → Langen Suchlauf starten** arbeitet gespeicherte Aufträge am Stück ab und zeigt den Fortschritt in einer sichtbaren Android-Benachrichtigung. Der Bildschirm darf aus sein. Du kannst den längeren Lauf beenden, ohne offene Aufträge zu löschen. Die App startet ihn nie automatisch.

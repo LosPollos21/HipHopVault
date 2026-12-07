@@ -166,6 +166,22 @@ public final class CatalogSearchTest {
         assertEquals("MusicBrainz (Zeitüberschreitung)", failure.sources);
     }
 
+    @Test public void abortDisconnectsCurrentRequestAndPreventsAnotherConnection() throws Exception {
+        var gate = new Metadata.CancelToken();
+        var disconnected = new java.util.concurrent.CountDownLatch(1);
+        java.net.HttpURLConnection connection = new java.net.HttpURLConnection(new java.net.URL("https://example.test/")) {
+            @Override public void disconnect() { disconnected.countDown(); }
+            @Override public boolean usingProxy() { return false; }
+            @Override public void connect() { fail("Unexpected connection"); }
+        };
+        gate.attach(connection);
+        gate.cancel();
+        assertTrue(disconnected.await(3, java.util.concurrent.TimeUnit.SECONDS));
+        assertThrows(java.io.InterruptedIOException.class,
+                () -> gate.request(true).read("https://example.test/another", ""));
+        assertTrue(gate.cancelled());
+    }
+
     @Test public void validatesBarcodesAndBoundsCooldown() throws Exception {
         assertEquals("4006381333931", Metadata.normalizeBarcode("4 006381 333931"));
         assertEquals("96385074", Metadata.normalizeBarcode("96385074"));

@@ -78,6 +78,13 @@ public final class VaultJobs {
         schedule(context);
     }
 
+    static int cancel(Context context, long onlyJob) {
+        var ids = new VaultStore(context).cancelOpen(onlyJob);
+        QueueWorker.cancelRequests(ids);
+        if (onlyJob == 0) QueueForegroundService.stop(context);
+        return ids.size();
+    }
+
     static void schedule(Context context) {
         OneTimeWorkRequest work=new OneTimeWorkRequest.Builder(QueueWorker.class)
                 .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())

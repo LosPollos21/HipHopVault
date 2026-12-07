@@ -151,6 +151,36 @@ final class Metadata {
         JSONObject read(String url, String token) throws IOException, JSONException;
     }
 
+    static final class CancelToken {
+        private volatile boolean cancelled;
+        private final java.util.concurrent.atomic.AtomicReference<HttpURLConnection> connection =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        boolean cancelled() { return cancelled; }
+
+        void cancel() {
+            cancelled = true;
+            HttpURLConnection current = connection.getAndSet(null);
+            if (current != null) java.util.concurrent.CompletableFuture.runAsync(current::disconnect);
+        }
+
+        void requireActive() throws java.io.InterruptedIOException {
+            if (cancelled || Thread.currentThread().isInterrupted())
+                throw new java.io.InterruptedIOException("Suche abgebrochen.");
+        }
+
+        void attach(HttpURLConnection current) throws java.io.InterruptedIOException {
+            connection.set(current);
+            requireActive();
+        }
+
+        void detach(HttpURLConnection current) { connection.compareAndSet(current, null); }
+
+        CatalogRequest request(boolean interactive) {
+            return (url, token) -> json(url, token, interactive, this);
+        }
+    }
+
     /** The result is a list of individual editions, never a cross-catalog merge. */
     static List<JSONObject> searchByBarcode(String barcode, String discogsToken)
             throws IOException, JSONException {
@@ -812,7 +842,7 @@ final class Metadata {
         return System.nanoTime() / 1_000_000;
     }
 
-    private static void rateLimit(String host, boolean interactive) throws IOException {
+    private static void rateLimit(String host, boolean interactive, CancelToken cancel) throws IOException {
         long delay = host.equals("itunes.apple.com") ? 3300
                 : host.equals("musicbrainz.org") || host.equals("api.discogs.com") ? 1100 : 0;
         // Don't reserve many future slots. A request that is waiting for its turn should
@@ -823,6 +853,7 @@ final class Metadata {
         }
         try {
             for (;;) {
+                cancel.requireActive();
                 long wait;
                 synchronized (NEXT_REQUEST) {
                     long now = nowMs();
@@ -894,28 +925,30 @@ final class Metadata {
 
 
     private static JSONObject json(String raw, String token) throws IOException, JSONException {
-        return json(raw, token, false);
+        return json(raw, token, false, new CancelToken());
     }
 
     private static JSONObject interactiveJson(String raw, String token) throws IOException, JSONException {
-        return json(raw, token, true);
+        return json(raw, token, true, new CancelToken());
     }
 
-    private static JSONObject json(String raw, String token, boolean interactive)
+    private static JSONObject json(String raw, String token, boolean interactive, CancelToken cancel)
             throws IOException, JSONException {
         URL url = new URL(raw);
         for (int hop = 0; hop < 6; hop++) {
             String host = url.getHost();
-            rateLimit(host, interactive);
+            rateLimit(host, interactive, cancel);
             HttpURLConnection c = connect(url);
             boolean statusKnown = false;
             try {
+                cancel.attach(c);
                 c.setRequestProperty("Accept", "application/json");
                 if (!token.isEmpty() && "api.discogs.com".equals(host)) {
                     if (!token.matches("[A-Za-z0-9_-]{1,200}")) throw new CredentialException();
                     c.setRequestProperty("Authorization", "Discogs token=" + token);
                 }
                 int status = c.getResponseCode();
+                cancel.requireActive();
                 statusKnown = status > 0;
                 if (status == 404 || status == 410) return null;
                 if (status == 401 || (!token.isEmpty() && status == 403)) {
@@ -941,18 +974,22 @@ final class Metadata {
                     byte[] buffer = new byte[8192];
                     int size;
                     while ((size = in.read(buffer)) != -1) {
+                        cancel.requireActive();
                         if (out.size() + size > MAX_RESPONSE) throw new IOException("Katalogantwort ist zu groß.");
                         out.write(buffer, 0, size);
                     }
+                    cancel.requireActive();
                     return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
                 }
             } catch (IOException e) {
+                cancel.requireActive();
                 if ((!statusKnown && !(e instanceof CredentialException))
                         || e instanceof java.net.SocketTimeoutException) {
                     if (!Thread.currentThread().isInterrupted()) pause(host, cooldownMs(0, null), 0);
                 }
                 throw e;
             } finally {
+                cancel.detach(c);
                 c.disconnect();
             }
         }

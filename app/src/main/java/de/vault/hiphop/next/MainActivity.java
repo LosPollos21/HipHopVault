@@ -58,6 +58,7 @@ import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
@@ -90,7 +91,7 @@ public final class MainActivity extends Activity {
     private AlbumAdapter adapter;
     private List<JSONObject> albums = Collections.emptyList();
     private CollectionSearch.Index searchIndex = CollectionSearch.index(albums);
-    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, 0, 0, 0, 0, Collections.emptyList());
+    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
     private boolean foreground, querying;
     private int filter, sort;
     private boolean grid;
@@ -240,6 +241,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
         data.shutdown();
+        if (catalogCall != null) cancelCatalog(catalogCall);
         catalog.shutdownNow();
         art.shutdownNow();
         super.onDestroy();
@@ -384,32 +386,46 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private boolean searchingCatalog;
+    private Metadata.CancelToken catalogCall;
+    private Future<?> catalogTask;
+
+    private void cancelCatalog(Metadata.CancelToken call) {
+        if (catalogCall != call) return;
+        catalogCall = null;
+        call.cancel();
+        if (catalogTask != null) catalogTask.cancel(true);
+        catalogTask = null;
+    }
+
+    private boolean finishCatalog(Metadata.CancelToken call, AlertDialog progress) {
+        if (catalogCall != call || call.cancelled()) return false;
+        catalogCall = null;
+        catalogTask = null;
+        if (!progress.isShowing()) return false;
+        progress.dismiss();
+        return true;
+    }
 
     private void findEditions(String artist, String title, String barcode) {
-        if (searchingCatalog) { toast("Eine Online-Suche läuft bereits."); return; }
+        if (catalogCall != null) { toast("Eine Online-Suche läuft bereits."); return; }
         boolean byCode = !barcode.isEmpty();
-        searchingCatalog = true;
+        Metadata.CancelToken call = new Metadata.CancelToken();
+        catalogCall = call;
         AlertDialog progress = new AlertDialog.Builder(this).setTitle("Kataloge werden durchsucht")
                 .setMessage(byCode ? "Barcode: " + barcode : join(" · ", artist, title))
-                .setNegativeButton("Schließen", null).show();
-        catalog.execute(() -> {
+                .setNegativeButton("Suche abbrechen", (d, w) -> cancelCatalog(call)).show();
+        progress.setOnDismissListener(d -> cancelCatalog(call));
+        catalogTask = catalog.submit(() -> {
             try {
                 String token = VaultJobs.discogsToken(getApplicationContext());
-                List<JSONObject> results = byCode ? Metadata.searchByBarcode(barcode, token)
-                        : Metadata.searchEditions(artist, title, token);
+                List<JSONObject> results = Metadata.searchCandidates(artist, title, byCode ? barcode : null, token,
+                        call.request(true));
                 ui(() -> {
-                    searchingCatalog = false;
-                    if (!progress.isShowing()) return;
-                    progress.dismiss();
-                    showEditions(results, artist, title, barcode);
+                    if (finishCatalog(call, progress)) showEditions(results, artist, title, barcode);
                 });
             } catch (Exception error) {
                 ui(() -> {
-                    searchingCatalog = false;
-                    if (!progress.isShowing()) return;
-                    progress.dismiss();
-                    noEditions(artist, title, barcode, true);
+                    if (finishCatalog(call, progress)) noEditions(artist, title, barcode, true);
                 });
             }
         });
@@ -465,21 +481,26 @@ public final class MainActivity extends Activity {
     }
 
     private void loadSelectedEdition(JSONObject candidate) {
-        if (searchingCatalog) { editDialog(null, candidate); return; }
-        searchingCatalog = true;
+        if (catalogCall != null) { editDialog(null, candidate); return; }
+        Metadata.CancelToken call = new Metadata.CancelToken();
+        catalogCall = call;
         AlertDialog progress = new AlertDialog.Builder(this).setTitle("Ausgabe wird geladen")
                 .setMessage("Titelliste und Cover werden geladen, falls verfügbar.")
-                .setNegativeButton("Ohne Details fortfahren", (d, w) -> editDialog(null, candidate)).show();
-        catalog.execute(() -> {
+                .setNegativeButton("Abbrechen", (d, w) -> cancelCatalog(call))
+                .setNeutralButton("Ohne Details fortfahren", (d, w) -> {
+                    cancelCatalog(call);
+                    editDialog(null, candidate);
+                }).show();
+        progress.setOnDismissListener(d -> cancelCatalog(call));
+        catalogTask = catalog.submit(() -> {
             JSONObject selected = candidate;
-            try { selected = Metadata.editionDetails(candidate, VaultJobs.discogsToken(getApplicationContext())); }
-            catch (Exception ignored) { /* The selected edition can still be saved. */ }
+            try {
+                selected = Metadata.editionDetails(candidate, VaultJobs.discogsToken(getApplicationContext()),
+                        call.request(true));
+            } catch (Exception ignored) { /* The selected edition can still be saved. */ }
             JSONObject edition = selected == null ? candidate : selected;
             ui(() -> {
-                searchingCatalog = false;
-                if (!progress.isShowing()) return;
-                progress.dismiss();
-                editDialog(null, edition);
+                if (finishCatalog(call, progress)) editDialog(null, edition);
             });
         });
     }
@@ -605,6 +626,22 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
+    private void confirmCancelJobs(long id) {
+        boolean all = id == 0;
+        new AlertDialog.Builder(this).setTitle(all ? "Alle offenen Suchen abbrechen?" : "Diesen Suchauftrag abbrechen?")
+                .setMessage("Es folgen keine automatischen Wiederholungen für abgebrochene Aufträge. "
+                        + "Deine Alben und bereits ergänzte Angaben bleiben erhalten.")
+                .setNegativeButton("Weiter suchen", null)
+                .setPositiveButton("Suche abbrechen", (d, w) -> async(() -> {
+                    int cancelled = VaultJobs.cancel(getApplicationContext(), id);
+                    ui(() -> {
+                        toast(cancelled == 0 ? "Kein offener Suchauftrag."
+                                : cancelled == 1 ? "Suchauftrag abgebrochen." : cancelled + " Suchaufträge abgebrochen.");
+                        refresh(true);
+                    });
+                }, e -> toast("Suche konnte nicht abgebrochen werden."))).show();
+    }
+
     private String jobFingerprintRendered;
     private void renderJobsPanel() {
         if (jobPanel == null) return;
@@ -623,12 +660,15 @@ public final class MainActivity extends Activity {
         if (jobs.total() > VaultStore.JOB_DETAIL_LIMIT)
             add(jobPanel, label("Bis zu " + VaultStore.JOB_DETAIL_LIMIT
                     + " Aufträge. Laufende und zur Wiederholung vorgemerkte Aufträge stehen oben.", 13, MUTED), 6);
-        int other = jobs.total() - jobs.open() - jobs.enriched() - jobs.unchanged() - jobs.noMatch() - jobs.failed();
+        int other = jobs.total() - jobs.open() - jobs.enriched() - jobs.unchanged() - jobs.noMatch() - jobs.failed() - jobs.cancelled();
         add(jobPanel, label(jobs.enriched() + " ergänzt · " + jobs.unchanged() + " unverändert · "
                 + jobs.noMatch() + " ohne Treffer · " + jobs.failed() + " nicht abgeschlossen"
+                + (jobs.cancelled() > 0 ? " · " + jobs.cancelled() + " abgebrochen" : "")
                 + (other > 0 ? " · " + other + " weitere beendet" : ""), 13, MUTED), 7);
+        if (jobs.open() > 0)
+            add(jobPanel, button("Alle offenen Suchen abbrechen", false, () -> confirmCancelJobs(0)), 7);
         if (jobs.open() > 0 || longRun) {
-            add(jobPanel, button(longRun ? "Langen Suchlauf beenden" : "Langen Suchlauf starten", !longRun, () -> {
+            add(jobPanel, button(longRun ? "Zurück in den Hintergrund" : "Langen Suchlauf starten", !longRun, () -> {
                 if (longRun) QueueForegroundService.stop(this); else confirmLongRun();
             }), 7);
             if (saver) add(jobPanel, label("Android-Energiesparmodus ist aktiv.", 13, GOLD), 4);
@@ -664,7 +704,9 @@ public final class MainActivity extends Activity {
         add(card, label(display, 13, GOLD), 4);
         String message = j.optString("message").trim();
         if (!message.isEmpty()) add(card, label(message, 13, MUTED), 3);
-        if ("failed".equals(status) || "not_found".equals(status)) {
+        if ("pending".equals(status) || "running".equals(status) || "retry".equals(status))
+            add(card, button("Auftrag abbrechen", false, () -> confirmCancelJobs(j.optLong("id"))), 6);
+        if ("failed".equals(status) || "not_found".equals(status) || "cancelled".equals(status)) {
             Button retry = button("Erneut versuchen", false, () -> async(() -> {
                 VaultJobs.retry(getApplicationContext(), j.optLong("id"));
                 ui(() -> { toast("Auftrag erneut eingereiht."); refresh(true); });

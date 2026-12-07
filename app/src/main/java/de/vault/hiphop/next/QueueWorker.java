@@ -25,6 +25,16 @@ public final class QueueWorker extends Worker {
     private static final long SESSION_MS = 90_000;
     private static final long[] RETRY_GAPS_MS = {60_000, 120_000, 300_000, 600_000, 1_200_000};
 
+    private static final java.util.concurrent.ConcurrentMap<Long, Metadata.CancelToken> ACTIVE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static void cancelRequests(List<Long> ids) {
+        for (Long id : ids) {
+            Metadata.CancelToken token = ACTIVE.get(id);
+            if (token != null) token.cancel();
+        }
+    }
+
     public QueueWorker(@NonNull Context context, @NonNull WorkerParameters parameters) {
         super(context, parameters);
     }
@@ -91,11 +101,17 @@ public final class QueueWorker extends Worker {
                 var tasks = new ArrayList<java.util.concurrent.Callable<Void>>();
                 for (long id : next.ready()) {
                     tasks.add(() -> {
-                        if (!stopped.getAsBoolean()) AlbumWorker.process(store, id, (artist, title) -> {
-                            JSONObject job = store.readJob(id);
-                            JSONObject album = job == null ? null : store.album(job.optLong("albumId"));
-                            return Metadata.lookup(artist, title, token, album, store.partial(id));
-                        }, () -> stopped.getAsBoolean() || Thread.currentThread().isInterrupted());
+                        Metadata.CancelToken call = new Metadata.CancelToken();
+                        ACTIVE.put(id, call);
+                        try {
+                            if (!stopped.getAsBoolean()) AlbumWorker.process(store, id, (artist, title) -> {
+                                JSONObject job = store.readJob(id);
+                                JSONObject album = job == null ? null : store.album(job.optLong("albumId"));
+                                return Metadata.lookup(artist, title, token, album, store.partial(id), call.request(false));
+                            }, () -> stopped.getAsBoolean() || call.cancelled() || Thread.currentThread().isInterrupted());
+                        } finally {
+                            ACTIVE.remove(id, call);
+                        }
                         return null;
                     });
                 }

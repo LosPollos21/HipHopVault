@@ -194,10 +194,10 @@ public final class VaultStore {
     }
 
     static final int JOB_DETAIL_LIMIT = 80;
-    record JobSnapshot(int total, int open, int enriched, int unchanged, int noMatch, int failed,
+    record JobSnapshot(int total, int open, int enriched, int unchanged, int noMatch, int failed, int cancelled,
                        List<JSONObject> details) {
         String fingerprint() { return total + ":" + open + ":" + enriched + ":" + unchanged + ":"
-                + noMatch + ":" + failed + ":" + details; }
+                + noMatch + ":" + failed + ":" + cancelled + ":" + details; }
     }
 
     JobSnapshot jobSnapshot() {
@@ -206,19 +206,20 @@ public final class VaultStore {
                 "COUNT(CASE WHEN status='enriched' THEN 1 END) AS enriched, " +
                 "COUNT(CASE WHEN status='unchanged' THEN 1 END) AS unchanged, " +
                 "COUNT(CASE WHEN status='not_found' THEN 1 END) AS no_match, " +
-                "COUNT(CASE WHEN status='failed' THEN 1 END) AS failed FROM jobs), " +
+                "COUNT(CASE WHEN status='failed' THEN 1 END) AS failed, " +
+                "COUNT(CASE WHEN status='cancelled' THEN 1 END) AS cancelled FROM jobs), " +
                 "details AS (SELECT *, CASE status WHEN 'running' THEN 0 WHEN 'retry' THEN 1 " +
                 "WHEN 'pending' THEN 2 ELSE 3 END AS priority FROM jobs " +
                 "ORDER BY priority, updated DESC, id DESC LIMIT " + JOB_DETAIL_LIMIT + ") " +
-                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open,s.enriched,s.unchanged,s.no_match,s.failed " +
+                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open,s.enriched,s.unchanged,s.no_match,s.failed,s.cancelled " +
                 "FROM stats s LEFT JOIN details d ON 1=1 ORDER BY d.priority,d.updated DESC,d.id DESC";
         var details = new ArrayList<JSONObject>();
         try (Cursor c = database.getReadableDatabase().rawQuery(sql, null)) {
             if (!c.moveToFirst()) throw new IllegalStateException("Missing job counts");
             int total = c.getInt(7), open = c.getInt(8), enriched = c.getInt(9), unchanged = c.getInt(10),
-                    noMatch = c.getInt(11), failed = c.getInt(12);
+                    noMatch = c.getInt(11), failed = c.getInt(12), cancelled = c.getInt(13);
             do { if (!c.isNull(0)) details.add(job(c)); } while (c.moveToNext());
-            return new JobSnapshot(total, open, enriched, unchanged, noMatch, failed, details);
+            return new JobSnapshot(total, open, enriched, unchanged, noMatch, failed, cancelled, details);
         }
     }
 
@@ -290,6 +291,36 @@ public final class VaultStore {
         } finally { db.endTransaction(); }
     }
 
+    List<Long> cancelOpen(long onlyId) {
+        SQLiteDatabase db = database.getWritableDatabase();
+        var ids = new ArrayList<Long>();
+        db.beginTransaction();
+        try {
+            String where = onlyId > 0 ? "active_key IS NOT NULL AND id=?" : "active_key IS NOT NULL";
+            String[] values = onlyId > 0 ? args(onlyId) : null;
+            try (Cursor c = db.query("jobs", new String[]{"id"}, where, values, null, null, null)) {
+                while (c.moveToNext()) ids.add(c.getLong(0));
+            }
+            if (!ids.isEmpty()) {
+                ContentValues change = new ContentValues();
+                change.put("status", "cancelled");
+                change.put("message", "Suche abgebrochen. Bereits gespeicherte Angaben bleiben erhalten.");
+                change.put("updated", System.currentTimeMillis());
+                change.putNull("active_key");
+                change.putNull("partial");
+                db.update("jobs", change, where, values);
+            }
+            db.setTransactionSuccessful();
+            return ids;
+        } finally { db.endTransaction(); }
+    }
+
+    private static boolean active(SQLiteDatabase db, long id) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM jobs WHERE id=? AND active_key IS NOT NULL", args(id))) {
+            return c.moveToFirst();
+        }
+    }
+
     boolean begin(long id) {
         try (android.database.sqlite.SQLiteStatement statement = database.getWritableDatabase().compileStatement(
                 "UPDATE jobs SET status='running', attempts=attempts+1, message='', updated=? WHERE active_key IS NOT NULL AND id=?")) {
@@ -345,6 +376,8 @@ public final class VaultStore {
         SQLiteDatabase db=database.getWritableDatabase();
         db.beginTransaction();
         try {
+            // A cancellation and a result commit serialize in the same SQLite transaction.
+            if (!active(db, id)) return;
             if (albumId==0 && existsForAdd(db,artist,title)) {
                 state(db,id,"duplicate","Dieses Album ist bereits in deiner Sammlung.",true);
             } else if (albumId>0 && readAlbum(db,albumId)==null) {

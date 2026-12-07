@@ -392,6 +392,125 @@ public final class VaultInstrumentedTest {
         assertEquals("pending", store.readJob(newJob).getString("status"));
     }
 
+    @Test public void onlyLocallyValidatedCoverIdentitySurvivesPersistence() throws Exception {
+        String release = "00000000-0000-0000-0000-000000000001";
+        long album = store.save(new JSONObject().put("artist", "Fixture").put("title", "Verified").put("format", "CD"));
+        long job = store.queue(album, "Fixture", "Verified");
+        AlbumWorker.process(store, job, (artist, title) -> new JSONObject().put("source", "MusicBrainz")
+                .put("format", "CD").put("musicBrainzReleaseId", release), () -> false);
+        JSONObject verified = store.album(album);
+        assertEquals(Metadata.coverIdentity(verified), verified.getString("_mbIdentity"));
+        store.save(new JSONObject().put("id", album).put("notes", "Keep"));
+        assertTrue(store.album(album).has("_mbIdentity"));
+        store.save(new JSONObject().put("id", album).put("title", "Edited"));
+        assertFalse(store.album(album).has("_mbIdentity"));
+
+        verified.put("title", "Imported").put("_mbIdentity", Metadata.coverIdentity(verified));
+        assertEquals(1, store.importJson(new org.json.JSONArray().put(verified).toString()).getInt("added"));
+        for (JSONObject row : store.albums()) assertFalse(row.has("_mbIdentity"));
+    }
+
+    @Test public void fasterLanesSaveUsefulPartialResultsWhileOneCatalogCallStalls() throws Exception {
+        String baselineDb = "instrumentation-baseline-213.db";
+        context.deleteDatabase(baselineDb);
+        VaultStore before = new VaultStore(context, baselineDb);
+        var controllers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var oldLanes = java.util.concurrent.Executors.newFixedThreadPool(3);
+        var blocked = new java.util.concurrent.CountDownLatch(1);
+        var bothSlowCallsStarted = new java.util.concurrent.CountDownLatch(2);
+        try {
+            long[] oldJobs = seedBenchmark(before);
+            seedBenchmark(store);
+            long start = SystemClock.elapsedRealtime();
+            java.util.concurrent.Future<?> legacy = controllers.submit(() -> {
+                // Pinned 2.1.3 scheduler: all three responses must finish before the next group starts.
+                for (int i = 0; i < oldJobs.length; i += 3) {
+                    var batch = new java.util.ArrayList<java.util.concurrent.Callable<Void>>();
+                    for (int j = i; j < Math.min(i + 3, oldJobs.length); j++) {
+                        long id = oldJobs[j];
+                        batch.add(() -> {
+                            AlbumWorker.process(before, id, (artist, title) ->
+                                    fixtureLookup(before, id, artist, title, bothSlowCallsStarted, blocked), () -> false);
+                            return null;
+                        });
+                    }
+                    for (var result : oldLanes.invokeAll(batch)) result.get();
+                }
+                return null;
+            });
+            java.util.concurrent.Future<?> fixed = controllers.submit(() -> {
+                QueueWorker.drain(store, () -> false, start + 75_000, null,
+                        (id, artist, title, call) -> fixtureLookup(store, id, artist, title, bothSlowCallsStarted, blocked));
+                return null;
+            });
+            assertTrue(bothSlowCallsStarted.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            long firstOld = 0, firstNew = 0;
+            while (SystemClock.elapsedRealtime() - start < 60_000) {
+                if (firstOld == 0 && improved(before) > 0) firstOld = SystemClock.elapsedRealtime() - start;
+                if (firstNew == 0 && improved(store) > 0) firstNew = SystemClock.elapsedRealtime() - start;
+                SystemClock.sleep(120);
+            }
+            int oldImproved = improved(before), newImproved = improved(store);
+            android.util.Log.i("VaultBenchmark", "60s synthetic (one stalled catalog call): baseline="
+                    + oldImproved + ", current=" + newImproved + ", first writes ms: " + firstOld + "/" + firstNew);
+            assertTrue(firstOld > 0 && firstNew > 0);
+            assertEquals(2, oldImproved);
+            assertEquals(7, newImproved);
+            assertEquals(7, store.jobSnapshot().partlyEnriched());
+            assertEquals(7, store.recentResults().size());
+            blocked.countDown();
+            fixed.get(12, java.util.concurrent.TimeUnit.SECONDS);
+            legacy.get(12, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            blocked.countDown();
+            controllers.shutdownNow();
+            oldLanes.shutdownNow();
+            before.closeForTest();
+            context.deleteDatabase(baselineDb);
+        }
+    }
+
+    private static long[] seedBenchmark(VaultStore target) throws Exception {
+        long[] jobs = new long[8];
+        for (int i = 0; i < jobs.length; i++) {
+            String title = i == 0 ? "Slow fixture" : "Fast fixture " + i;
+            long album = target.save(new JSONObject().put("artist", "Fixture").put("title", title)
+                    .put("format", "CD").put("cover", "data:image/jpeg;base64,xxxx").put("tracks", "Intro"));
+            jobs[i] = target.queue(album, "Fixture", title);
+        }
+        return jobs;
+    }
+
+    private static int improved(VaultStore target) {
+        int count = 0;
+        for (JSONObject row : target.albums()) if ("1998".equals(row.optString("year"))) count++;
+        return count;
+    }
+
+    private static JSONObject fixtureLookup(VaultStore target, long id, String artist, String title,
+            java.util.concurrent.CountDownLatch arrived, java.util.concurrent.CountDownLatch release)
+            throws java.io.IOException, org.json.JSONException {
+        JSONObject job = target.readJob(id);
+        return Metadata.lookup(artist, title, "", target.album(job.optLong("albumId")), target.partial(id), (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/")) {
+                if ("Slow fixture".equals(title)) {
+                    arrived.countDown();
+                    try {
+                        if (!release.await(70, java.util.concurrent.TimeUnit.SECONDS))
+                            throw new java.io.IOException("Stalled fixture timeout");
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        throw new java.io.InterruptedIOException();
+                    }
+                }
+                throw new java.net.SocketTimeoutException("Fixture provider offline");
+            }
+            return new JSONObject().put("results", new org.json.JSONArray().put(new JSONObject()
+                    .put("artistName", artist).put("collectionName", title).put("collectionId", 42)
+                    .put("releaseDate", "1998-01-01")));
+        });
+    }
+
     @Test public void abortAfterFetchingNeverCreatesANewAlbum() throws Exception {
         long id = store.queue(0, "Cancel fixture", "Never added");
         AlbumWorker.process(store, id, (artist, title) -> {

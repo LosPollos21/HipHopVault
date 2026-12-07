@@ -2,6 +2,12 @@
 
 Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Tape). Nur der Branch `vault-2.0` enthält diese Version. Die ZIP-Dateien der früheren Versionen sind unveränderte Archive.
 
+## Neuerung in 2.1.4
+
+- Ein langsamer Katalogaufruf hält die beiden übrigen Plätze im Suchlauf nicht mehr an. Kataloglimits bleiben unverändert.
+- Fehlt nur das Cover, kann Vault eine bereits in der App geprüfte MusicBrainz-Zuordnung für Cover Art Archive wiederverwenden. Bei geänderten oder importierten Zuordnungen prüft Vault neu.
+- Unter **Aufträge** und **Letzte Ergebnisse** erscheinen bereits gespeicherte Ergänzungen auch dann, wenn noch ein weiterer Versuch offen ist.
+
 ## Neuerung in 2.1.3
 
 - Unter **Aufträge** kannst du einen einzelnen Auftrag oder **alle offenen Suchen abbrechen**. Abgebrochene Aufträge bleiben als Ergebnisse sichtbar und werden nur auf Wunsch neu gestartet. Bereits gespeicherte Alben und Angaben bleiben erhalten.

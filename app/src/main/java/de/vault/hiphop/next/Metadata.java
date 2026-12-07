@@ -58,11 +58,19 @@ final class Metadata {
         if (!missingCore(existing, previous, result) && !needCover && existing != null)
             return album(artist, title, "");
 
-        try {
-            merge(result, musicBrainz(artist, title, existing, previous, request));
-            if (result.optBoolean("retry")) failed.put("MusicBrainz", result.optString("detailFailure"));
-        } catch (IOException | JSONException e) {
-            failed.put("MusicBrainz", safeFailure(e));
+        if (needCover && !missingCore(existing, previous, result) && existing != null
+                && mbid(existing.optString("musicBrainzReleaseId"))
+                && coverIdentity(existing).equals(existing.optString("_mbIdentity"))) {
+            merge(result, album(artist, title, "MusicBrainz")
+                    .put("musicBrainzReleaseId", existing.optString("musicBrainzReleaseId"))
+                    .put("musicBrainzReleaseGroupId", existing.optString("musicBrainzReleaseGroupId")));
+        } else {
+            try {
+                merge(result, musicBrainz(artist, title, existing, previous, request));
+                if (result.optBoolean("retry")) failed.put("MusicBrainz", result.optString("detailFailure"));
+            } catch (IOException | JSONException e) {
+                failed.put("MusicBrainz", safeFailure(e));
+            }
         }
 
         if (needCover) {
@@ -126,6 +134,23 @@ final class Metadata {
     static final class CatalogUnavailable extends IOException {
         final String sources;
         CatalogUnavailable(String sources) { super("Katalog vorübergehend nicht erreichbar"); this.sources = sources; }
+    }
+
+    static String coverIdentity(JSONObject album) {
+        return Identity.editionKey(album.optString("artist"), album.optString("title"),
+                album.optString("format"), album.optString("pressing"), false)
+                + "|" + album.optString("musicBrainzReleaseId") + "|" + album.optString("musicBrainzReleaseGroupId");
+    }
+
+    static boolean canTrustCoverIdentity(JSONObject album, JSONObject data) {
+        String release = data.optString("musicBrainzReleaseId");
+        String group = data.optString("musicBrainzReleaseGroupId");
+        return mbid(release) && release.equals(album.optString("musicBrainzReleaseId"))
+                && group.equals(album.optString("musicBrainzReleaseGroupId"))
+                && data.optString("source").contains("MusicBrainz")
+                && (!has(album, "pressing") || exact(album.optString("pressing"), data.optString("pressing")))
+                && (!has(album, "format") || Identity.medium(album.optString("format"))
+                        .equals(Identity.medium(data.optString("format"))));
     }
 
     private static boolean coverNeeded(JSONObject existing, JSONObject previous) {

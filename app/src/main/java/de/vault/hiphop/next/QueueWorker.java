@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -88,37 +89,61 @@ public final class QueueWorker extends Worker {
     }
 
     private static void drain(VaultStore store, String token, BooleanSupplier stopped, long deadline,
-            IntConsumer update)
-            throws InterruptedException, ExecutionException {
+            IntConsumer update) throws InterruptedException, ExecutionException {
+        drain(store, stopped, deadline, update, (id, artist, title, call) -> {
+            JSONObject job = store.readJob(id);
+            JSONObject album = job == null ? null : store.album(job.optLong("albumId"));
+            return Metadata.lookup(artist, title, token, album, store.partial(id), call.request(false));
+        });
+    }
+
+    interface JobLookup {
+        JSONObject lookup(long id, String artist, String title, Metadata.CancelToken call)
+                throws java.io.IOException, org.json.JSONException;
+    }
+
+    // Maintain three lanes without making a fast response wait for its slow neighbors.
+    static void drain(VaultStore store, BooleanSupplier stopped, long deadline, IntConsumer update,
+            JobLookup lookup) throws InterruptedException, ExecutionException {
         store.recoverInterrupted();
-        ExecutorService lanes = Executors.newFixedThreadPool(LANES);
+        ExecutorService pool = Executors.newFixedThreadPool(LANES);
+        var completion = new java.util.concurrent.ExecutorCompletionService<Long>(pool);
+        var inFlight = new java.util.HashSet<Long>();
+        var abandoned = new java.util.concurrent.atomic.AtomicBoolean();
+        BooleanSupplier halt = () -> stopped.getAsBoolean() || abandoned.get();
         try {
-            while (!stopped.getAsBoolean() && SystemClock.elapsedRealtime() < deadline) {
+            while (!halt.getAsBoolean()) {
                 List<VaultStore.QueueEntry> entries = store.queueEntries();
                 if (update != null) update.accept(entries.size());
-                Plan next = plan(entries, System.currentTimeMillis(), LANES);
-                if (next.ready().isEmpty()) break;
-                var tasks = new ArrayList<java.util.concurrent.Callable<Void>>();
-                for (long id : next.ready()) {
-                    tasks.add(() -> {
-                        Metadata.CancelToken call = new Metadata.CancelToken();
-                        ACTIVE.put(id, call);
-                        try {
-                            if (!stopped.getAsBoolean()) AlbumWorker.process(store, id, (artist, title) -> {
-                                JSONObject job = store.readJob(id);
-                                JSONObject album = job == null ? null : store.album(job.optLong("albumId"));
-                                return Metadata.lookup(artist, title, token, album, store.partial(id), call.request(false));
-                            }, () -> stopped.getAsBoolean() || call.cancelled() || Thread.currentThread().isInterrupted());
-                        } finally {
-                            ACTIVE.remove(id, call);
-                        }
-                        return null;
-                    });
+                int free = LANES - inFlight.size();
+                if (free > 0 && SystemClock.elapsedRealtime() < deadline) {
+                    var eligible = new ArrayList<VaultStore.QueueEntry>();
+                    for (VaultStore.QueueEntry entry : entries)
+                        if (!inFlight.contains(entry.id())) eligible.add(entry);
+                    for (long id : plan(eligible, System.currentTimeMillis(), free).ready()) {
+                        inFlight.add(id);
+                        completion.submit(() -> {
+                            Metadata.CancelToken call = new Metadata.CancelToken();
+                            ACTIVE.put(id, call);
+                            try {
+                                if (!halt.getAsBoolean()) AlbumWorker.process(store, id,
+                                        (artist, title) -> lookup.lookup(id, artist, title, call),
+                                        () -> halt.getAsBoolean() || call.cancelled() || Thread.currentThread().isInterrupted());
+                            } finally {
+                                ACTIVE.remove(id, call);
+                            }
+                            return id;
+                        });
+                    }
                 }
-                for (var result : lanes.invokeAll(tasks)) result.get();
+                if (inFlight.isEmpty()) break;
+                var completed = completion.poll(250, TimeUnit.MILLISECONDS);
+                if (completed != null) inFlight.remove(completed.get());
             }
         } finally {
-            lanes.shutdownNow();
+            abandoned.set(true);
+            cancelRequests(new ArrayList<>(inFlight));
+            pool.shutdownNow();
         }
     }
 

@@ -20,7 +20,7 @@ public final class VaultStore {
     private static volatile Database singleton;
     private static final String[] FIELDS = {"artist","title","year","label","format","tracks","cover","barcode",
             "condition","pressing","price","value","notes","wish","favorite","source","coverSource",
-            "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
+            "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired", "_mbIdentity"};
     private static final String[] ENRICH = {"year","label","format","tracks","source",
             "providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
     private static final int MAX_ALBUM_CHARS = 1_500_000;
@@ -86,9 +86,11 @@ public final class VaultStore {
             if(candidate.has("cover") && !candidate.optString("cover","").equals(merged.optString("cover",""))) {
                 merged.remove("coverPixels"); merged.remove("coverSource"); merged.remove("providerLink");
             }
-            for(String key: FIELDS) if(candidate.has(key)) {
+            String identity = Metadata.coverIdentity(merged);
+            for(String key: FIELDS) if(!"_mbIdentity".equals(key) && candidate.has(key)) {
                 if(candidate.isNull(key)) merged.remove(key); else put(merged,key,candidate.opt(key));
             }
+            if (!identity.equals(Metadata.coverIdentity(merged))) merged.remove("_mbIdentity");
             long saved = writeAlbum(db,merged,id);
             db.setTransactionSuccessful();
             return saved;
@@ -175,6 +177,7 @@ public final class VaultStore {
             for (int i=0;i<input.length();i++) {
                 JSONObject row = input.optJSONObject(i);
                 if (row==null) { invalid++; continue; }
+                row.remove("_mbIdentity"); // Imported identifiers are not locally verified.
                 try { writeAlbum(db,row,0); added++; }
                 catch (SQLiteConstraintException e) { duplicates++; }
                 catch (IllegalArgumentException e) { invalid++; }
@@ -194,10 +197,13 @@ public final class VaultStore {
     }
 
     static final int JOB_DETAIL_LIMIT = 80;
-    record JobSnapshot(int total, int open, int enriched, int unchanged, int noMatch, int failed, int cancelled,
+    // partial is app-generated JSON; only an existing album can have persisted field updates.
+    private static final String PARTIAL_CHANGE = "active_key IS NOT NULL AND album_id>0 "
+            + "AND instr(partial, '\"_appliedFields\":[\"')>0";
+    record JobSnapshot(int total, int open, int enriched, int unchanged, int noMatch, int failed, int cancelled, int partlyEnriched,
                        List<JSONObject> details) {
         String fingerprint() { return total + ":" + open + ":" + enriched + ":" + unchanged + ":"
-                + noMatch + ":" + failed + ":" + cancelled + ":" + details; }
+                + noMatch + ":" + failed + ":" + cancelled + ":" + partlyEnriched + ":" + details; }
     }
 
     JobSnapshot jobSnapshot() {
@@ -207,23 +213,24 @@ public final class VaultStore {
                 "COUNT(CASE WHEN status='unchanged' THEN 1 END) AS unchanged, " +
                 "COUNT(CASE WHEN status='not_found' THEN 1 END) AS no_match, " +
                 "COUNT(CASE WHEN status='failed' THEN 1 END) AS failed, " +
-                "COUNT(CASE WHEN status='cancelled' THEN 1 END) AS cancelled FROM jobs), " +
+                "COUNT(CASE WHEN status='cancelled' THEN 1 END) AS cancelled, " +
+                "COUNT(DISTINCT CASE WHEN " + PARTIAL_CHANGE + " THEN album_id END) AS partly_enriched FROM jobs), " +
                 "details AS (SELECT *, CASE status WHEN 'running' THEN 0 WHEN 'retry' THEN 1 " +
                 "WHEN 'pending' THEN 2 ELSE 3 END AS priority FROM jobs " +
                 "ORDER BY priority, updated DESC, id DESC LIMIT " + JOB_DETAIL_LIMIT + ") " +
-                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open,s.enriched,s.unchanged,s.no_match,s.failed,s.cancelled " +
+                "SELECT d.id,d.album_id,d.artist,d.title,d.status,d.attempts,d.message,s.total,s.open,s.enriched,s.unchanged,s.no_match,s.failed,s.cancelled,s.partly_enriched " +
                 "FROM stats s LEFT JOIN details d ON 1=1 ORDER BY d.priority,d.updated DESC,d.id DESC";
         var details = new ArrayList<JSONObject>();
         try (Cursor c = database.getReadableDatabase().rawQuery(sql, null)) {
             if (!c.moveToFirst()) throw new IllegalStateException("Missing job counts");
             int total = c.getInt(7), open = c.getInt(8), enriched = c.getInt(9), unchanged = c.getInt(10),
-                    noMatch = c.getInt(11), failed = c.getInt(12), cancelled = c.getInt(13);
+                    noMatch = c.getInt(11), failed = c.getInt(12), cancelled = c.getInt(13), partlyEnriched = c.getInt(14);
             do { if (!c.isNull(0)) details.add(job(c)); } while (c.moveToNext());
-            return new JobSnapshot(total, open, enriched, unchanged, noMatch, failed, cancelled, details);
+            return new JobSnapshot(total, open, enriched, unchanged, noMatch, failed, cancelled, partlyEnriched, details);
         }
     }
 
-    List<JSONObject> recentResults() { return readJobs("WHERE active_key IS NULL ORDER BY updated DESC,id DESC LIMIT 50"); }
+    List<JSONObject> recentResults() { return readJobs("WHERE active_key IS NULL OR (" + PARTIAL_CHANGE + ") ORDER BY updated DESC,id DESC LIMIT 50"); }
 
     record QueueEntry(long id, String status, int attempts, long updated) {}
 
@@ -408,6 +415,7 @@ public final class VaultStore {
                         db.update("jobs",saved,"id=? AND active_key IS NOT NULL",args(id));
                         state(db,id,"retry","Teilergebnis. Suche wird automatisch fortgesetzt.",false);
                     } else {
+                        if (Metadata.canTrustCoverIdentity(current, data)) put(current, "_mbIdentity", Metadata.coverIdentity(current));
                         boolean written=true;
                         try { writeAlbum(db,current,albumId); }
                         catch(SQLiteConstraintException e) {
@@ -416,6 +424,7 @@ public final class VaultStore {
                                 // Keep the original edition when the inferred format collides.
                                 JSONObject before = readAlbum(db,albumId);
                                 if (before.has("format")) put(current,"format",before.opt("format")); else current.remove("format");
+                                current.remove("_mbIdentity");
                                 writeAlbum(db,current,albumId);
                             }
                         }

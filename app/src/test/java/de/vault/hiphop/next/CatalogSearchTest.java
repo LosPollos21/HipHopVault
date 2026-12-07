@@ -182,6 +182,33 @@ public final class CatalogSearchTest {
         assertTrue(gate.cancelled());
     }
 
+    @Test public void verifiedExistingEditionFindsCoverWithoutAnotherMusicBrainzSearch() throws Exception {
+        JSONObject album = new JSONObject().put("artist", "2Pac").put("title", "Album")
+                .put("year", "1994").put("label", "Fixture").put("format", "CD").put("tracks", "Intro")
+                .put("musicBrainzReleaseId", RELEASE_A).put("musicBrainzReleaseGroupId", RELEASE_GROUP);
+        album.put("_mbIdentity", Metadata.coverIdentity(album));
+        var calls = new java.util.ArrayList<String>();
+        Metadata.CatalogRequest catalog = (url, token) -> {
+            calls.add(url);
+            if (url.contains("/release-group/" + RELEASE_GROUP))
+                return new JSONObject().put("images", new JSONArray().put(new JSONObject().put("front", true)
+                        .put("thumbnails", new JSONObject().put("1200", "https://archive.org/example.jpg"))));
+            if (url.equals("https://coverartarchive.org/release/" + RELEASE_A)) return null;
+            throw new java.net.SocketTimeoutException("Fixture unavailable");
+        };
+        JSONObject result = Metadata.lookup("2Pac", "Album", "", album, null, catalog);
+        assertEquals(1200, result.getInt("coverPixels"));
+        assertEquals(List.of("https://coverartarchive.org/release/" + RELEASE_A,
+                "https://coverartarchive.org/release-group/" + RELEASE_GROUP), calls);
+
+        album.put("title", "Different album");
+        calls.clear();
+        assertThrows(Metadata.CatalogUnavailable.class,
+                () -> Metadata.lookup("2Pac", "Different album", "", album, null, catalog));
+        assertEquals(1, calls.size());
+        assertTrue(calls.get(0).startsWith("https://musicbrainz.org"));
+    }
+
     @Test public void validatesBarcodesAndBoundsCooldown() throws Exception {
         assertEquals("4006381333931", Metadata.normalizeBarcode("4 006381 333931"));
         assertEquals("96385074", Metadata.normalizeBarcode("96385074"));

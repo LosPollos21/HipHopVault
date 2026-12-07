@@ -51,10 +51,10 @@ jobs:
       - name: Unit tests, lint and debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
-      - name: Check out the installed 2.1.2 baseline for upgrade testing
+      - name: Check out the installed 2.1.3 baseline for upgrade testing
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 313f0b290de234118ec099d3a38230cf6b678bdb
+          ref: eba488117deb4526884367f27f84c30363695e61
           path: .vault-upgrade-base
           persist-credentials: false
 
@@ -74,6 +74,7 @@ jobs:
           script: |
             python3 .github/scripts/check-upgrade.py .vault-upgrade-base/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
             gradle --no-daemon :app:connectedDebugAndroidTest
+            adb logcat -d -s VaultBenchmark:I "*:S"
 
       - name: Require unit and device tests to have run
         run: |

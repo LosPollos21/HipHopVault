@@ -91,7 +91,7 @@ public final class MainActivity extends Activity {
     private AlbumAdapter adapter;
     private List<JSONObject> albums = Collections.emptyList();
     private CollectionSearch.Index searchIndex = CollectionSearch.index(albums);
-    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
+    private VaultStore.JobSnapshot jobs = new VaultStore.JobSnapshot(0, 0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
     private boolean foreground, querying;
     private int filter, sort;
     private boolean grid;
@@ -674,7 +674,10 @@ public final class MainActivity extends Activity {
             if (saver) add(jobPanel, label("Android-Energiesparmodus ist aktiv.", 13, GOLD), 4);
             add(jobPanel, button("Hinweise zur Akkunutzung", false, this::showBatteryHelp), 3);
         }
-        if (jobs.total() > jobs.open()) add(jobPanel, button("Letzte Ergebnisse", false, this::resultsDialog), 7);
+        if (jobs.partlyEnriched() > 0) add(jobPanel, label(jobs.partlyEnriched()
+                + " offene Aufträge haben bereits Angaben ergänzt.", 13, GOLD), 7);
+        if (jobs.total() > jobs.open() || jobs.partlyEnriched() > 0)
+            add(jobPanel, button("Letzte Ergebnisse", false, this::resultsDialog), 7);
         for (JSONObject j : jobs.details()) add(jobPanel, jobCard(j), 8);
     }
 

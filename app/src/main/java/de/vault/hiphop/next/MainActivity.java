@@ -1,8 +1,10 @@
 package de.vault.hiphop.next;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -14,6 +16,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -64,7 +67,7 @@ import javax.net.ssl.HttpsURLConnection;
 public final class MainActivity extends Activity {
     private static final int BG = 0xff101012, PANEL = 0xff19191d, PANEL2 = 0xff232328;
     private static final int GOLD = 0xffeac276, TEXT = 0xfffaf4e9, MUTED = 0xffbfb7aa, LINE = 0xff38312a;
-    private static final int IMPORT = 110, EXPORT = 111, COVER = 112, BARCODE = 113;
+    private static final int IMPORT = 110, EXPORT = 111, COVER = 112, BARCODE = 113, LONG_RUN_NOTIFICATIONS = 114;
     private static final int MAX_BACKUP = 48 * 1024 * 1024, MAX_COVER = 5 * 1024 * 1024;
     private static final String DISCOGS_ATTRIBUTION = "Data provided by Discogs";
     private static final String DISCOGS_NOTICE = "This application uses Discogs’ API but is not affiliated with, "
@@ -561,10 +564,54 @@ public final class MainActivity extends Activity {
         jobsButton.setText(n == 0 ? "Aufträge" : "Aufträge · " + n);
     }
 
+    private void confirmLongRun() {
+        new AlertDialog.Builder(this).setTitle("Langen Suchlauf starten?")
+                .setMessage("Die App arbeitet ohne die kurzen Hintergrund-Etappen weiter und zeigt eine Benachrichtigung. "
+                        + "Du kannst den Bildschirm ausschalten oder den Lauf jederzeit beenden. "
+                        + "Der Lauf kann mehr Akku und mobile Daten verbrauchen.")
+                .setNegativeButton("Abbrechen", null).setPositiveButton("Starten", (d, w) -> {
+                    if (android.os.Build.VERSION.SDK_INT >= 33
+                            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            && !getPreferences(MODE_PRIVATE).getBoolean("longRunAsked", false)) {
+                        getPreferences(MODE_PRIVATE).edit().putBoolean("longRunAsked", true).apply();
+                        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, LONG_RUN_NOTIFICATIONS);
+                    } else startLongRun();
+                }).show();
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == LONG_RUN_NOTIFICATIONS) startLongRun();
+    }
+
+    private void startLongRun() {
+        try {
+            QueueForegroundService.start(this);
+            toast("Langer Suchlauf wird gestartet.");
+        } catch (IllegalStateException | SecurityException cannotStart) {
+            toast("Android konnte den langen Lauf gerade nicht starten. Aufträge bleiben gespeichert.");
+        }
+    }
+
+    private void showBatteryHelp() {
+        new AlertDialog.Builder(this).setTitle("Wenn Android den Suchlauf bremst")
+                .setMessage("Im Energiesparmodus kann Android die Suche unterbrechen. In den App-Infos findest du gegebenenfalls "
+                        + "die Einstellung für die Akkunutzung. Ändere sie nur, wenn du mehr Akkuverbrauch für längere Suchläufe akzeptierst.")
+                .setNegativeButton("Schließen", null).setPositiveButton("App-Infos öffnen", (d, w) -> {
+                    Intent settings = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", getPackageName(), null));
+                    try { startActivity(settings); }
+                    catch (RuntimeException unavailable) { toast("App-Infos in den Android-Einstellungen öffnen."); }
+                }).show();
+    }
+
     private String jobFingerprintRendered;
     private void renderJobsPanel() {
         if (jobPanel == null) return;
-        String snapshot = jobs.fingerprint();
+        boolean longRun = QueueForegroundService.running();
+        PowerManager power = getSystemService(PowerManager.class);
+        boolean saver = power != null && power.isPowerSaveMode();
+        String snapshot = jobs.fingerprint() + longRun + saver;
         if (snapshot.equals(jobFingerprintRendered)) return;
         jobFingerprintRendered = snapshot;
         jobPanel.removeAllViews();
@@ -580,6 +627,13 @@ public final class MainActivity extends Activity {
         add(jobPanel, label(jobs.enriched() + " ergänzt · " + jobs.unchanged() + " unverändert · "
                 + jobs.noMatch() + " ohne Treffer · " + jobs.failed() + " nicht abgeschlossen"
                 + (other > 0 ? " · " + other + " weitere beendet" : ""), 13, MUTED), 7);
+        if (jobs.open() > 0 || longRun) {
+            add(jobPanel, button(longRun ? "Langen Suchlauf beenden" : "Langen Suchlauf starten", !longRun, () -> {
+                if (longRun) QueueForegroundService.stop(this); else confirmLongRun();
+            }), 7);
+            if (saver) add(jobPanel, label("Android-Energiesparmodus ist aktiv.", 13, GOLD), 4);
+            add(jobPanel, button("Hinweise zur Akkunutzung", false, this::showBatteryHelp), 3);
+        }
         if (jobs.total() > jobs.open()) add(jobPanel, button("Letzte Ergebnisse", false, this::resultsDialog), 7);
         for (JSONObject j : jobs.details()) add(jobPanel, jobCard(j), 8);
     }

@@ -215,6 +215,38 @@ public final class VaultInstrumentedTest {
         assertTrue(QueueWorker.plan(store.queueEntries(), now + 61_000, 3).ready().contains(retry));
     }
 
+    @Test public void userStartsExplicitLongRunFromVisibleActivity() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        String fixture = "Long run fixture " + System.nanoTime();
+        long[] ids = new long[24], albums = new long[ids.length];
+        PowerManager power = context.getSystemService(PowerManager.class);
+        android.content.pm.ServiceInfo service = context.getPackageManager().getServiceInfo(
+                new android.content.ComponentName(context, QueueForegroundService.class), 0);
+        assertFalse(service.exported);
+        if (android.os.Build.VERSION.SDK_INT >= 29) assertEquals(
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.getForegroundServiceType());
+        try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+            for (int i = 0; i < ids.length; i++) {
+                String title = "Fixture " + i;
+                albums[i] = appStore.save(new JSONObject().put("artist", fixture).put("title", title));
+                ids[i] = appStore.queue(0, fixture, title);
+            }
+            scenario.onActivity(QueueForegroundService::start);
+            shell("input keyevent KEYCODE_SLEEP");
+            long screenDeadline = SystemClock.elapsedRealtime() + 10_000;
+            while (power.isInteractive() && SystemClock.elapsedRealtime() < screenDeadline) SystemClock.sleep(150);
+            assertFalse(power.isInteractive());
+            long deadline = SystemClock.elapsedRealtime() + 45_000;
+            while (SystemClock.elapsedRealtime() < deadline
+                    && !"duplicate".equals(appStore.readJob(ids[ids.length - 1]).optString("status"))) SystemClock.sleep(200);
+            for (long id : ids) assertEquals("duplicate", appStore.readJob(id).optString("status"));
+        } finally {
+            QueueForegroundService.stop(context);
+            shell("input keyevent KEYCODE_WAKEUP");
+            for (long album : albums) if (album > 0) appStore.delete(album);
+        }
+    }
+
     @Test public void importsLegacyArrayAndEnvelopeWithoutOverwriting() throws Exception {
         String legacy="{\"version\":1,\"albums\":[{\"id\":\"old-1\",\"artist\":\"Nas\",\"title\":\"Illmatic\",\"format\":\"CD\",\"year\":\"1994\",\"tracks\":\"N.Y. State of Mind\",\"favorite\":true}]}";
         assertEquals(1,store.importJson(legacy).getInt("added"));

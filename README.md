@@ -2,6 +2,11 @@
 
 Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Tape). Nur der Branch `vault-2.0` enthält diese Version. Die ZIP-Dateien der früheren Versionen sind unveränderte Archive.
 
+## Neuerung in 2.1.2
+
+- **Aufträge → Langen Suchlauf starten** arbeitet gespeicherte Aufträge am Stück ab und zeigt den Fortschritt in einer sichtbaren Android-Benachrichtigung. Der Bildschirm darf aus sein. Du kannst den längeren Lauf beenden, ohne offene Aufträge zu löschen. Die App startet ihn nie automatisch.
+- Der längere Lauf endet, wenn gerade keine ausführbaren Aufträge übrig sind, spätestens nach rund 45 Minuten. Spätere Versuche bleiben gespeichert. Androids Energiesparregeln, Netzqualität und Kataloglimits gelten weiter.
+
 ## Neuerung in 2.1.1
 
 - Ein gemeinsamer gespeicherter Hintergrundlauf arbeitet neue Aufträge ab, während Wiederholungen warten. Offene Aufträge aus 2.1 bleiben erhalten; ein bereits gespeichertes Album muss nicht erneut importiert werden.

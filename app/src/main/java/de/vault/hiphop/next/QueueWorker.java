@@ -13,10 +13,14 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** One durable queue instead of one competing Android job for every album. */
 public final class QueueWorker extends Worker {
     private static final Object LOCK = new Object();
+    private static final AtomicInteger FOREGROUND_WAITERS = new AtomicInteger();
+    static final long FOREGROUND_MS = 45 * 60_000L;
     private static final int LANES = 3;
     private static final long SESSION_MS = 90_000;
     private static final long[] RETRY_GAPS_MS = {60_000, 120_000, 300_000, 600_000, 1_200_000};
@@ -28,15 +32,15 @@ public final class QueueWorker extends Worker {
     @NonNull @Override public Result doWork() {
         synchronized (LOCK) {
             if (isStopped()) return Result.retry();
+            if (FOREGROUND_WAITERS.get() > 0) return Result.success();
             Context context = getApplicationContext();
             VaultStore store = new VaultStore(context);
             try {
-                drain(store, VaultJobs.discogsToken(context), this::isStopped,
-                        SystemClock.elapsedRealtime() + SESSION_MS);
+                drain(store, VaultJobs.discogsToken(context),
+                        () -> isStopped() || FOREGROUND_WAITERS.get() > 0,
+                        SystemClock.elapsedRealtime() + SESSION_MS, null);
                 if (isStopped()) return Result.retry();
-                Plan next = plan(store.queueEntries(), System.currentTimeMillis(), LANES);
-                if (!next.ready().isEmpty()) VaultJobs.schedule(context);
-                else if (next.delayMs() != Long.MAX_VALUE) VaultJobs.scheduleWake(context, next.delayMs());
+                if (FOREGROUND_WAITERS.get() == 0) scheduleNext(context, store);
                 return Result.success();
             } catch (InterruptedException stopped) {
                 Thread.currentThread().interrupt();
@@ -47,13 +51,42 @@ public final class QueueWorker extends Worker {
         }
     }
 
-    private static void drain(VaultStore store, String token, BooleanSupplier stopped, long deadline)
+    static void runForeground(Context context, BooleanSupplier stopped, IntConsumer update) {
+        FOREGROUND_WAITERS.incrementAndGet();
+        try {
+            synchronized (LOCK) {
+                if (!stopped.getAsBoolean()) {
+                    VaultStore store = new VaultStore(context);
+                    drain(store, VaultJobs.discogsToken(context), stopped,
+                            SystemClock.elapsedRealtime() + FOREGROUND_MS, update);
+                }
+            }
+        } catch (InterruptedException stoppedEarly) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | RuntimeException unexpected) {
+            // The durable queue will resume through its ordinary worker.
+        } finally {
+            if (FOREGROUND_WAITERS.decrementAndGet() == 0)
+                scheduleNext(context, new VaultStore(context));
+        }
+    }
+
+    private static void scheduleNext(Context context, VaultStore store) {
+        Plan next = plan(store.queueEntries(), System.currentTimeMillis(), LANES);
+        if (!next.ready().isEmpty()) VaultJobs.schedule(context);
+        else if (next.delayMs() != Long.MAX_VALUE) VaultJobs.scheduleWake(context, next.delayMs());
+    }
+
+    private static void drain(VaultStore store, String token, BooleanSupplier stopped, long deadline,
+            IntConsumer update)
             throws InterruptedException, ExecutionException {
         store.recoverInterrupted();
         ExecutorService lanes = Executors.newFixedThreadPool(LANES);
         try {
             while (!stopped.getAsBoolean() && SystemClock.elapsedRealtime() < deadline) {
-                Plan next = plan(store.queueEntries(), System.currentTimeMillis(), LANES);
+                List<VaultStore.QueueEntry> entries = store.queueEntries();
+                if (update != null) update.accept(entries.size());
+                Plan next = plan(entries, System.currentTimeMillis(), LANES);
                 if (next.ready().isEmpty()) break;
                 var tasks = new ArrayList<java.util.concurrent.Callable<Void>>();
                 for (long id : next.ready()) {

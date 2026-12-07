@@ -35,6 +35,7 @@ final class Metadata {
     private static final int MAX_RESPONSE = 4 * 1024 * 1024;
     private static final Map<String, Long> NEXT_REQUEST = new HashMap<>();
     private static final Map<String, Long> PAUSE_UNTIL = new HashMap<>();
+    private static final Map<String, Integer> PAUSE_STATUS = new HashMap<>();
     private static final Map<String, Integer> WAITING_INTERACTIVE = new HashMap<>();
     private static final int CANDIDATE_LIMIT = 24;
 
@@ -52,16 +53,16 @@ final class Metadata {
 
         JSONObject result = new JSONObject();
         String token = discogsToken == null ? "" : discogsToken.trim();
-        var failed = new java.util.LinkedHashSet<String>();
+        var failed = new java.util.LinkedHashMap<String, String>();
         boolean needCover = coverNeeded(existing, previous);
         if (!missingCore(existing, previous, result) && !needCover && existing != null)
             return album(artist, title, "");
 
         try {
             merge(result, musicBrainz(artist, title, existing, previous, request));
-            if (result.optBoolean("retry")) failed.add("MusicBrainz");
+            if (result.optBoolean("retry")) failed.put("MusicBrainz", result.optString("detailFailure"));
         } catch (IOException | JSONException e) {
-            failed.add("MusicBrainz");
+            failed.put("MusicBrainz", safeFailure(e));
         }
 
         if (needCover) {
@@ -75,7 +76,7 @@ final class Metadata {
                     if (art == null && mbid(group)) art = coverArt("release-group", group, request);
                     merge(result, art);
                 } catch (IOException | JSONException e) {
-                    failed.add("Cover Art Archive");
+                    failed.put("Cover Art Archive", safeFailure(e));
                 }
             }
         }
@@ -86,7 +87,7 @@ final class Metadata {
             } catch (CredentialException e) {
                 result.put("discogsAuthRequired", true);
             } catch (IOException | JSONException e) {
-                failed.add("Discogs");
+                failed.put("Discogs", safeFailure(e));
             }
         }
 
@@ -95,10 +96,10 @@ final class Metadata {
         if (needYear || needTracks) {
             try {
                 JSONObject apple = itunes(artist, title, needTracks, request);
-                if (apple != null && apple.optBoolean("retry")) failed.add("iTunes");
+                if (apple != null && apple.optBoolean("retry")) failed.put("iTunes", apple.optString("detailFailure"));
                 merge(result, apple);
             } catch (IOException | JSONException e) {
-                failed.add("iTunes");
+                failed.put("iTunes", safeFailure(e));
             }
         }
 
@@ -111,7 +112,9 @@ final class Metadata {
         if (!missingAcross("year", existing, previous, result)
                 && !missingAcross("tracks", existing, previous, result)) failed.remove("iTunes");
         if (!failed.isEmpty()) {
-            String sources = String.join(", ", failed);
+            var entries = new ArrayList<String>();
+            failed.forEach((name, reason) -> entries.add(reason.isEmpty() ? name : name + " (" + reason + ")"));
+            String sources = String.join(", ", entries);
             if (!has(result, "title")) throw new CatalogUnavailable(sources);
             result.put("retry", true);
             result.put("retrySources", sources);
@@ -566,7 +569,7 @@ final class Metadata {
                     + (wantTracks ? "recordings+" : "") + "labels+release-groups", "");
             if (details != null) return mbRelease(details, best, artist, title, false);
         } catch (IOException | JSONException ignored) {
-            summary.put("retry", true);
+            summary.put("retry", true).put("detailFailure", safeFailure(ignored));
         }
         return summary;
     }
@@ -726,7 +729,7 @@ final class Metadata {
                     try {
                         merge(result, itunesTracks(id, country, request));
                     } catch (IOException | JSONException e) {
-                        result.put("retry", true);
+                        result.put("retry", true).put("detailFailure", safeFailure(e));
                     }
                 }
                 return result;
@@ -824,7 +827,7 @@ final class Metadata {
                 synchronized (NEXT_REQUEST) {
                     long now = nowMs();
                     if (PAUSE_UNTIL.getOrDefault(host, now) > now)
-                        throw new PausedCatalogException();
+                        throw new PausedCatalogException(PAUSE_STATUS.getOrDefault(host, 0));
                     wait = NEXT_REQUEST.getOrDefault(host, now) - now;
                     if (wait <= 0) {
                         if (interactive || WAITING_INTERACTIVE.getOrDefault(host, 0) == 0) {
@@ -850,10 +853,13 @@ final class Metadata {
         }
     }
 
-    private static void pause(String host, long delay) {
+    private static void pause(String host, long delay, int status) {
         synchronized (NEXT_REQUEST) {
             long until = nowMs() + delay;
-            PAUSE_UNTIL.put(host, Math.max(until, PAUSE_UNTIL.getOrDefault(host, until)));
+            if (until >= PAUSE_UNTIL.getOrDefault(host, until)) {
+                PAUSE_UNTIL.put(host, until);
+                PAUSE_STATUS.put(host, status);
+            }
         }
     }
 
@@ -926,10 +932,10 @@ final class Metadata {
                 }
                 if (status != 200) {
                     if (status == 403)
-                        pause(host, 120_000);
+                        pause(host, 120_000, status);
                     else if (status == 408 || status == 429 || status >= 500)
-                        pause(host, cooldownMs(status, c.getHeaderField("Retry-After")));
-                    throw new IOException("Musikkatalog antwortet mit HTTP " + status + ".");
+                        pause(host, cooldownMs(status, c.getHeaderField("Retry-After")), status);
+                    throw new CatalogHttpException(status);
                 }
                 try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                     byte[] buffer = new byte[8192];
@@ -943,7 +949,7 @@ final class Metadata {
             } catch (IOException e) {
                 if ((!statusKnown && !(e instanceof CredentialException))
                         || e instanceof java.net.SocketTimeoutException) {
-                    if (!Thread.currentThread().isInterrupted()) pause(host, cooldownMs(0, null));
+                    if (!Thread.currentThread().isInterrupted()) pause(host, cooldownMs(0, null), 0);
                 }
                 throw e;
             } finally {
@@ -953,9 +959,21 @@ final class Metadata {
         throw new IOException("Zu viele Weiterleitungen beim Musikkatalog.");
     }
 
-    private static final class PausedCatalogException extends IOException {
-        private static final long serialVersionUID = 1L;
-        PausedCatalogException() { super("Dieser Musikkatalog ist vorübergehend pausiert."); }
+    private static String safeFailure(Exception e) {
+        if (e instanceof CatalogHttpException http && http.status > 0) return "HTTP " + http.status;
+        if (e instanceof java.net.SocketTimeoutException) return "Zeitüberschreitung";
+        if (e instanceof java.net.UnknownHostException) return "DNS";
+        if (e instanceof javax.net.ssl.SSLException) return "TLS";
+        return "";
+    }
+
+    private static class CatalogHttpException extends IOException {
+        final int status;
+        CatalogHttpException(int status) { super("Katalogantwort HTTP " + status); this.status = status; }
+    }
+
+    private static final class PausedCatalogException extends CatalogHttpException {
+        PausedCatalogException(int status) { super(status); }
     }
 
     private static final class CredentialException extends IOException {

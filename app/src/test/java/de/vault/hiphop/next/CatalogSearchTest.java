@@ -156,6 +156,16 @@ public final class CatalogSearchTest {
         assertEquals("MusicBrainz", failure.sources);
     }
 
+    @Test public void diagnosticNamesTimeoutWithoutLeakingNetworkDetails() {
+        Metadata.CatalogUnavailable failure = assertThrows(Metadata.CatalogUnavailable.class,
+                () -> Metadata.lookup("Artist", "Album", "", null, null, (url, token) -> {
+                    if (url.startsWith("https://musicbrainz.org"))
+                        throw new java.net.SocketTimeoutException("Connection to private diagnostic fixture");
+                    return new JSONObject().put("results", new JSONArray());
+                }));
+        assertEquals("MusicBrainz (Zeitüberschreitung)", failure.sources);
+    }
+
     @Test public void validatesBarcodesAndBoundsCooldown() throws Exception {
         assertEquals("4006381333931", Metadata.normalizeBarcode("4 006381 333931"));
         assertEquals("96385074", Metadata.normalizeBarcode("96385074"));

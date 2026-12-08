@@ -48,6 +48,53 @@ public final class CatalogSearchTest {
         }
     }
 
+    @Test public void barcodeSearchTriesEquivalentCodeAfterUnrelatedRowsAndVerifiesMissingSummaryBarcode()
+            throws Exception {
+        List<String> calls = new java.util.ArrayList<>();
+        List<JSONObject> results = Metadata.searchCandidates("", "", UPC, "example-token", (url, token) -> {
+            calls.add(url);
+            if (url.startsWith("https://musicbrainz.org/"))
+                throw new java.net.SocketTimeoutException("Not a public diagnostic");
+            if (url.endsWith("barcode=" + UPC)) return new JSONObject().put("results",
+                    new JSONArray().put(discogs(70, "4006381333931", "Other - Album")));
+            if (url.endsWith("barcode=0" + UPC)) {
+                JSONObject summary = discogs(71, UPC, "2Pac - Album");
+                summary.remove("barcode");
+                return new JSONObject().put("results", new JSONArray().put(summary));
+            }
+            assertTrue(url.endsWith("/releases/71"));
+            return new JSONObject().put("id", 71).put("identifiers", new JSONArray()
+                    .put(new JSONObject().put("type", "Barcode").put("value", "0 " + UPC)));
+        });
+        assertEquals(4, calls.size());
+        assertEquals(1, results.size());
+        assertEquals(71, results.get(0).getLong("discogsReleaseId"));
+        assertEquals(UPC, results.get(0).getString("barcode"));
+        assertFalse(results.get(0).has("cover"));
+    }
+
+    @Test public void missingSummaryBarcodeCannotMatchAnUnverifiedPressing() throws Exception {
+        assertTrue(Metadata.searchCandidates("", "", "4006381333931", "example-token", (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/")) return releases();
+            if (url.contains("/database/search")) {
+                JSONObject summary = discogs(71, UPC, "2Pac - Album");
+                summary.remove("barcode");
+                return new JSONObject().put("results", new JSONArray().put(summary));
+            }
+            return new JSONObject().put("id", 71).put("identifiers", new JSONArray()
+                    .put(new JSONObject().put("type", "Barcode").put("value", UPC)));
+        }).isEmpty());
+    }
+
+    @Test public void barcodeOutageNamesTheSourceWithoutExposingExceptionDetails() {
+        Metadata.CatalogUnavailable failure = assertThrows(Metadata.CatalogUnavailable.class,
+                () -> Metadata.searchCandidates("", "", UPC, "", (url, token) -> {
+                    assertTrue(url.startsWith("https://musicbrainz.org/"));
+                    throw new java.net.SocketTimeoutException("Private diagnostic detail");
+                }));
+        assertEquals("MusicBrainz (Zeitüberschreitung)", failure.sources);
+    }
+
     @Test public void titleSearchKeepsOnlyExactMatchesButAcceptsArtistSpelling() throws Exception {
         List<JSONObject> choices = Metadata.searchCandidates("2 Pac", "Album", null, "", (url, token) -> {
             assertTrue(URLDecoder.decode(url, StandardCharsets.UTF_8).contains("artist:\"2Pac\""));

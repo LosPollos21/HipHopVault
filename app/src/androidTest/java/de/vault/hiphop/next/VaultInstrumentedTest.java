@@ -90,6 +90,63 @@ public final class VaultInstrumentedTest {
         }
     }
 
+    @Test public void barcodeFindsSavedEditionLocallyAndManualEntryKeepsDigits() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        String upc = "012345678905";
+        long album = appStore.save(new JSONObject().put("artist", "Barcode Fixture")
+                .put("title", "Offline Match").put("barcode", "0" + upc));
+        try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+            UiAutomation ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+            waitForText(scenario, "Offline Match");
+            openBarcodeDialog(ui);
+            enterBarcode(ui, upc);
+            tapWindowText(ui, "Suchen", false);
+            awaitWindowText(ui, "In deiner Sammlung gefunden", false);
+            awaitWindowText(ui, "Barcode Fixture · Offline Match", true);
+            tapWindowText(ui, "Schließen", false);
+
+            openBarcodeDialog(ui);
+            enterBarcode(ui, upc);
+            tapWindowText(ui, "Manuell anlegen", false);
+            awaitWindowText(ui, "Album manuell hinzufügen", false);
+            awaitWindowText(ui, "Barcode übernommen: " + upc, false);
+            tapWindowText(ui, "Abbrechen", false);
+        } finally {
+            appStore.delete(album);
+            appStore.closeForTest();
+        }
+    }
+
+    private static void openBarcodeDialog(UiAutomation ui) {
+        tapWindowText(ui, "Alle Einträge ▾", false);
+        tapWindowText(ui, "Neues Album", false);
+        tapWindowText(ui, "Barcode,", true);
+        awaitWindowText(ui, "Barcode suchen", false);
+    }
+
+    private static void enterBarcode(UiAutomation ui, String barcode) {
+        java.util.ArrayDeque<AccessibilityNodeInfo> nodes = new java.util.ArrayDeque<>();
+        nodes.add(ui.getRootInActiveWindow());
+        AccessibilityNodeInfo input = null;
+        while (!nodes.isEmpty()) {
+            AccessibilityNodeInfo node = nodes.removeFirst();
+            if ("android.widget.EditText".contentEquals(node.getClassName()) && node.isVisibleToUser()
+                    && "EAN / UPC".contentEquals(node.getHintText() == null ? "" : node.getHintText())) {
+                input = node;
+                break;
+            }
+            for (int j = 0; j < node.getChildCount(); j++) {
+                AccessibilityNodeInfo child = node.getChild(j);
+                if (child != null) nodes.add(child);
+            }
+        }
+        assertNotNull("EAN / UPC editor", input);
+        android.os.Bundle args = new android.os.Bundle();
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, barcode);
+        assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args));
+        awaitWindowText(ui, barcode, false);
+    }
+
     private static AccessibilityNodeInfo windowText(UiAutomation ui, String expected, boolean prefix) {
         AccessibilityNodeInfo root = ui.getRootInActiveWindow();
         if (root == null) return null;

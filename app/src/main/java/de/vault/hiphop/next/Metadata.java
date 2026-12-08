@@ -228,7 +228,7 @@ final class Metadata {
 
         var choices = new ArrayList<Choice>();
         Set<String> seen = new HashSet<>();
-        IOException failure = null;
+        Map<String, String> failures = new java.util.LinkedHashMap<>();
         String token = discogsToken == null ? "" : discogsToken.trim();
         try {
             String q = barcode.isEmpty()
@@ -265,7 +265,7 @@ final class Metadata {
                 choices.add(new Choice(data, score));
             }
         } catch (IOException | JSONException e) {
-            failure = catalogFailure(e);
+            failures.put("MusicBrainz", safeFailure(e));
         }
 
         if (!token.isEmpty()) {
@@ -274,51 +274,71 @@ final class Metadata {
                 String args = barcode.isEmpty()
                         ? "artist=" + encode(searchArtist(artist)) + "&release_title=" + encode(title)
                         : "barcode=" + encode(barcode);
-                JSONArray rows = array(request.read(url + args, token), "results");
-                // EAN-13 and zero-prefixed UPC-A describe the same code. Try the other
-                // spelling only when the first server query returns nothing.
-                if (rows.length() == 0 && !barcode.isEmpty()) {
-                    String variant = barcodeVariant(barcode);
-                    if (!variant.isEmpty()) rows = array(request.read(url + "barcode=" + variant, token),
-                            "results");
-                }
-                for (int i = 0; i < rows.length(); i++) {
-                    JSONObject row = rows.optJSONObject(i);
-                    if (row == null || row.optLong("id") <= 0) continue;
-                    String combined = row.optString("title");
-                    int divider = combined.indexOf(" - ");
-                    if (divider <= 0 || divider + 3 >= combined.length()) continue;
-                    String name = combined.substring(0, divider).replaceFirst("\\s+\\(\\d+\\)$", "");
-                    String releaseTitle = combined.substring(divider + 3);
-                    if (barcode.isEmpty()) {
-                        if (!artistExact(artist, name) || !exact(title, releaseTitle)) continue;
-                    } else if (!barcodeIn(row.optJSONArray("barcode"), barcode)) continue;
-                    long id = row.getLong("id");
-                    if (!seen.add("dc:" + id)) continue;
-                    JSONObject data = album(name, releaseTitle, "Discogs");
-                    data.put("discogsReleaseId", id);
-                    data.put("discogsUrl", "https://www.discogs.com/release/" + id);
-                    put(data, "year", year(row.optString("year")));
-                    put(data, "label", array(row, "label").optString(0));
-                    JSONArray formats = array(row, "format");
-                    if (formats.length() == 0) {
-                        for (int j = 0; j < array(row, "formats").length(); j++) {
-                            JSONObject f = array(row, "formats").optJSONObject(j);
-                            if (f != null) formats.put(f.optString("name"));
+                String variant = barcodeVariant(barcode);
+                int candidatesBefore = choices.size();
+                int remainingChecks = 3;
+                Set<Long> checkedDetails = new HashSet<>();
+                for (String query : variant.isEmpty() ? new String[]{args} : new String[]{args, "barcode=" + variant}) {
+                    JSONArray rows = array(request.read(url + query, token), "results");
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject row = rows.optJSONObject(i);
+                        if (row == null || row.optLong("id") <= 0) continue;
+                        String combined = row.optString("title");
+                        int divider = combined.indexOf(" - ");
+                        if (divider <= 0 || divider + 3 >= combined.length()) continue;
+                        String name = combined.substring(0, divider).replaceFirst("\\s+\\(\\d+\\)$", "");
+                        String releaseTitle = combined.substring(divider + 3);
+                        if (barcode.isEmpty()) {
+                            if (!artistExact(artist, name) || !exact(title, releaseTitle)) continue;
                         }
+                        long id = row.getLong("id");
+                        if (!barcode.isEmpty() && !barcodeIn(row, barcode)) {
+                            // Search summaries can omit identifiers; verify the release before offering it.
+                            if (row.has("barcode") && !row.isNull("barcode")
+                                    && (array(row, "barcode").length() > 0
+                                    || row.opt("barcode") instanceof String code && !code.trim().isEmpty())) continue;
+                            if (remainingChecks == 0 || !checkedDetails.add(id)) continue;
+                            remainingChecks--;
+                            try {
+                                JSONObject detail = request.read(DISCOGS + "releases/" + id, token);
+                                if (detail == null || detail.optLong("id") != id
+                                        || !discogsIdentifiersMatch(detail, barcode)) continue;
+                            } catch (CredentialException denied) {
+                                throw denied;
+                            } catch (IOException | JSONException e) {
+                                failures.put("Discogs", safeFailure(e));
+                                continue;
+                            }
+                        }
+                        if (!seen.add("dc:" + id)) continue;
+                        JSONObject data = album(name, releaseTitle, "Discogs");
+                        data.put("discogsReleaseId", id);
+                        data.put("discogsUrl", "https://www.discogs.com/release/" + id);
+                        put(data, "year", year(row.optString("year")));
+                        put(data, "label", array(row, "label").optString(0));
+                        JSONArray formats = array(row, "format");
+                        if (formats.length() == 0) {
+                            for (int j = 0; j < array(row, "formats").length(); j++) {
+                                JSONObject f = array(row, "formats").optJSONObject(j);
+                                if (f != null) formats.put(f.optString("name"));
+                            }
+                        }
+                        for (int j = 0; j < formats.length() && !has(data, "format"); j++)
+                            put(data, "format", physical(formats.optString(j)));
+                        String country = row.optString("country").trim();
+                        put(data, "country", country);
+                        put(data, "pressing", editionLabel(country, row.optString("catno"), ""));
+                        if (!barcode.isEmpty()) data.put("barcode", barcode);
+                        else put(data, "barcode", normalizeBarcode(array(row, "barcode").optString(0)));
+                        choices.add(new Choice(data, 84 + (has(data, "format") ? 8 : 0)
+                                + (has(data, "pressing") ? 5 : 0) + (has(data, "year") ? 3 : 0)));
                     }
-                    for (int j = 0; j < formats.length() && !has(data, "format"); j++)
-                        put(data, "format", physical(formats.optString(j)));
-                    String country = row.optString("country").trim();
-                    put(data, "country", country);
-                    put(data, "pressing", editionLabel(country, row.optString("catno"), ""));
-                    if (!barcode.isEmpty()) data.put("barcode", barcode);
-                    else put(data, "barcode", normalizeBarcode(array(row, "barcode").optString(0)));
-                    choices.add(new Choice(data, 84 + (has(data, "format") ? 8 : 0)
-                            + (has(data, "pressing") ? 5 : 0) + (has(data, "year") ? 3 : 0)));
+                    if (choices.size() > candidatesBefore) break;
                 }
+            } catch (CredentialException denied) {
+                failures.put("Discogs", "Token fehlt oder ist ungültig");
             } catch (IOException | JSONException e) {
-                if (failure == null) failure = catalogFailure(e);
+                failures.put("Discogs", safeFailure(e));
             }
         }
 
@@ -345,11 +365,16 @@ final class Metadata {
                     choices.add(new Choice(data, alternate ? 40 : 50));
                 }
             } catch (IOException | JSONException e) {
-                if (failure == null) failure = catalogFailure(e);
+                failures.put("iTunes", safeFailure(e));
             }
         }
 
-        if (choices.isEmpty() && failure != null) throw failure;
+        if (choices.isEmpty() && !failures.isEmpty()) {
+            List<String> sources = new ArrayList<>();
+            failures.forEach((source, reason) -> sources.add(source
+                    + (reason.isEmpty() ? "" : " (" + reason + ")")));
+            throw new CatalogUnavailable(String.join(", ", sources));
+        }
         choices.sort(Comparator.comparingInt(Choice::score).reversed());
         var result = new ArrayList<JSONObject>();
         for (Choice choice : choices) {
@@ -360,11 +385,6 @@ final class Metadata {
     }
 
     private record Choice(JSONObject data, int score) {}
-
-    private static IOException catalogFailure(Exception cause) {
-        return cause instanceof CredentialException ? (IOException) cause
-                : new IOException("Mindestens ein Musikkatalog ist vorübergehend nicht erreichbar.", cause);
-    }
 
     static JSONObject editionDetails(JSONObject candidate, String discogsToken) throws IOException, JSONException {
         return editionDetails(candidate, discogsToken, Metadata::interactiveJson);
@@ -450,15 +470,28 @@ final class Metadata {
         return variant.isEmpty() ? term : "(" + term + " OR barcode:" + quoted(variant) + ")";
     }
 
-    private static boolean sameBarcode(String expected, String candidate) {
+    static boolean sameBarcode(String expected, String candidate) {
         String normalized = normalizeBarcode(candidate);
         return !normalized.isEmpty()
                 && (expected.equals(normalized) || barcodeVariant(expected).equals(normalized));
     }
 
-    private static boolean barcodeIn(JSONArray entries, String barcode) {
-        for (int i = 0; entries != null && i < entries.length(); i++)
+    private static boolean barcodeIn(JSONObject row, String barcode) {
+        if (row.opt("barcode") instanceof String direct && sameBarcode(barcode, direct)) return true;
+        JSONArray entries = array(row, "barcode");
+        for (int i = 0; i < entries.length(); i++)
             if (sameBarcode(barcode, entries.optString(i))) return true;
+        return false;
+    }
+
+    private static boolean discogsIdentifiersMatch(JSONObject detail, String barcode) {
+        if (barcodeIn(detail, barcode)) return true;
+        JSONArray identifiers = array(detail, "identifiers");
+        for (int i = 0; i < identifiers.length(); i++) {
+            JSONObject identifier = identifiers.optJSONObject(i);
+            if (identifier != null && "Barcode".equalsIgnoreCase(identifier.optString("type"))
+                    && sameBarcode(barcode, identifier.optString("value"))) return true;
+        }
         return false;
     }
 

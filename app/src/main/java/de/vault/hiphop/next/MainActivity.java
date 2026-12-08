@@ -336,7 +336,8 @@ public final class MainActivity extends Activity {
 
     private void barcodeDialog(String barcode) {
         LinearLayout body = dialogBody();
-        body.addView(label("Scanne den Strichcode auf der Rückseite oder gib die Ziffern ein.", 14, MUTED));
+        body.addView(label(barcode.isEmpty() ? "Scanne den Strichcode auf der Rückseite oder gib die Ziffern ein."
+                : "Barcode übernommen. Die App prüft zuerst deine Sammlung.", 14, MUTED));
         EditText code = input(body, "EAN / UPC", barcode, false);
         code.setInputType(InputType.TYPE_CLASS_NUMBER);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Barcode suchen")
@@ -344,10 +345,20 @@ public final class MainActivity extends Activity {
                 .setNeutralButton("Scannen", null).setPositiveButton("Suchen", null).create();
         add(body, button("In meiner Sammlung prüfen", false, () -> {
             String gtin = BarcodeDecoder.normalizeGtin(value(code));
-            if (gtin == null) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
+            if (gtin == null || gtin.isEmpty()) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
             dialog.dismiss();
             setCategory(0);
             search.setText(gtin);
+        }), 8);
+        add(body, button("Manuell anlegen", false, () -> {
+            String input = value(code);
+            String gtin = input.isEmpty() ? "" : BarcodeDecoder.normalizeGtin(input);
+            if (gtin == null || !input.isEmpty() && gtin.isEmpty()) {
+                code.setError("Gültigen EAN- oder UPC-Barcode eingeben");
+                return;
+            }
+            dialog.dismiss();
+            manualEdition("", "", gtin);
         }), 8);
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
@@ -358,8 +369,34 @@ public final class MainActivity extends Activity {
             String gtin = BarcodeDecoder.normalizeGtin(value(code));
             if (gtin == null || gtin.isEmpty()) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
             dialog.dismiss();
-            findEditions("", "", gtin);
+            findBarcode(gtin);
         });
+    }
+
+    private void findBarcode(String barcode) {
+        List<JSONObject> local = new ArrayList<>();
+        for (JSONObject entry : albums) {
+            if (Metadata.sameBarcode(barcode, entry.optString("barcode"))) local.add(entry);
+        }
+        if (local.isEmpty()) {
+            findEditions("", "", barcode);
+            return;
+        }
+        LinearLayout body = dialogBody();
+        body.addView(label("Barcode " + barcode + " · Auf diesem Gerät gefunden", 14, MUTED));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("In deiner Sammlung gefunden")
+                .setView(scroller(body)).setNegativeButton("Schließen", null)
+                .setPositiveButton("Weitere Ausgaben online", (d, w) -> findEditions("", "", barcode)).create();
+        for (JSONObject entry : local) {
+            String suffix = join(" · ", entry.optString("format"), entry.optString("pressing"),
+                    entry.optBoolean("wish") ? "Wunschliste" : "");
+            String title = join(" · ", entry.optString("artist"), entry.optString("title"), suffix);
+            add(body, button(title, false, () -> {
+                dialog.dismiss();
+                detailDialog(entry);
+            }), 8);
+        }
+        dialog.show();
     }
 
     private Metadata.CancelToken catalogCall;
@@ -400,29 +437,57 @@ public final class MainActivity extends Activity {
                     if (finishCatalog(call, progress)) showEditions(results, artist, title, barcode);
                 });
             } catch (Exception error) {
+                String sources = error instanceof Metadata.CatalogUnavailable unavailable ? unavailable.sources : "";
                 ui(() -> {
-                    if (finishCatalog(call, progress)) noEditions(artist, title, barcode, true);
+                    if (finishCatalog(call, progress)) noEditions(artist, title, barcode, true, sources);
                 });
             }
         });
     }
 
-    private void noEditions(String artist, String title, String barcode, boolean failed) {
+    private void manualEdition(String artist, String title, String barcode) {
+        JSONObject seed = new JSONObject();
+        try { seed.put("artist", artist).put("title", title).put("barcode", barcode); }
+        catch (org.json.JSONException ignored) { }
+        editDialog(null, seed);
+    }
+
+    private void noEditions(String artist, String title, String barcode, boolean failed, String sources) {
+        if (!barcode.isEmpty()) {
+            String status = failed ? "Die Online-Abfrage war unvollständig."
+                    : "Die abgefragten Kataloge hatten keinen bestätigten Treffer.";
+            if (!sources.isEmpty()) status += "\nBetroffen: " + sources;
+            if (!VaultJobs.hasDiscogsToken(this)) status += "\nDiscogs wurde ohne persönlichen Token nicht abgefragt.";
+            LinearLayout body = dialogBody();
+            body.addView(label("Gelesener Barcode: " + barcode + "\n\n" + status, 15, TEXT));
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(failed ? "Barcode erkannt, Katalogabfrage fehlgeschlagen" : "Keine passende Ausgabe zum Barcode")
+                    .setView(scroller(body)).setNegativeButton("Schließen", null)
+                    .setPositiveButton(failed ? "Erneut versuchen" : "Eingabe ändern", (d, w) -> {
+                        if (failed) findBarcode(barcode); else barcodeDialog(barcode);
+                    }).create();
+            add(body, button("Manuell mit Barcode anlegen", false, () -> {
+                dialog.dismiss();
+                manualEdition(artist, title, barcode);
+            }), 8);
+            if (failed) add(body, button("Barcode prüfen oder ändern", false, () -> {
+                dialog.dismiss();
+                barcodeDialog(barcode);
+            }), 8);
+            dialog.show();
+            return;
+        }
+        String status = failed ? "Die Online-Suche konnte nicht vollständig ausgeführt werden."
+                : "Prüfe die Eingabe oder lege die Ausgabe manuell an.";
+        if (!sources.isEmpty()) status += "\nBetroffen: " + sources;
         new AlertDialog.Builder(this).setTitle(failed ? "Katalog vorübergehend nicht erreichbar" : "Keine passende Ausgabe gefunden")
-                .setMessage(failed ? "Die Online-Suche konnte nicht vollständig ausgeführt werden."
-                        : "Prüfe die Eingabe oder lege die Ausgabe manuell an.")
-                .setNegativeButton("Schließen", null).setNeutralButton("Manuell", (d, w) -> {
-                    JSONObject seed = new JSONObject();
-                    try { seed.put("artist", artist).put("title", title).put("barcode", barcode); }
-                    catch (org.json.JSONException ignored) { }
-                    editDialog(null, seed);
-                }).setPositiveButton("Eingabe ändern", (d, w) -> {
-                    if (barcode.isEmpty()) onlineDialog(artist, title); else barcodeDialog(barcode);
-                }).show();
+                .setMessage(status).setNegativeButton("Schließen", null)
+                .setNeutralButton("Manuell", (d, w) -> manualEdition(artist, title, barcode))
+                .setPositiveButton("Eingabe ändern", (d, w) -> onlineDialog(artist, title)).show();
     }
 
     private void showEditions(List<JSONObject> results, String artist, String title, String barcode) {
-        if (results.isEmpty()) { noEditions(artist, title, barcode, false); return; }
+        if (results.isEmpty()) { noEditions(artist, title, barcode, false, ""); return; }
         LinearLayout body = dialogBody();
         body.addView(label("Wähle die Ausgabe, die zu deiner Platte oder CD passt. Gespeichert wird erst nach Bestätigung.", 14, MUTED));
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Passende Ausgaben")
@@ -926,6 +991,9 @@ public final class MainActivity extends Activity {
     private void editDialog(JSONObject original, JSONObject seed) {
         JSONObject old = original != null ? original : seed != null ? seed : new JSONObject();
         LinearLayout body = dialogBody();
+        boolean manualNew = original == null && (seed == null || seed.optString("source").isEmpty());
+        if (manualNew && !old.optString("barcode").isEmpty())
+            add(body, label("Barcode übernommen: " + old.optString("barcode"), 14, GOLD), 0);
         String[] fields = {"artist", "title", "format", "year", "label", "condition", "pressing", "price", "value", "tracks", "notes", "barcode", "cover"};
         String[] names = {"Künstler", "Albumtitel", "Format (Vinyl / CD / Tape)", "Jahr", "Label", "Zustand",
                 "Pressung", "Kaufpreis", "Wert", "Titelliste", "Notizen", "Barcode (EAN / UPC)", "Cover-Link (HTTPS)"};
@@ -971,7 +1039,7 @@ public final class MainActivity extends Activity {
         CheckBox enrich = check("Fehlende Angaben online ergänzen", false);
         if (original == null) add(body, enrich, 6);
 
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? (seed == null ? "Album manuell hinzufügen" : "Ausgabe übernehmen") : "Album bearbeiten")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? (manualNew ? "Album manuell hinzufügen" : "Ausgabe übernehmen") : "Album bearbeiten")
                 .setView(scroller(body)).setNegativeButton("Abbrechen", null).setPositiveButton("Speichern", null).create();
         dialog.setOnDismissListener(d -> pendingCover = null);
         dialog.show();

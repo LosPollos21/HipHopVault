@@ -51,10 +51,10 @@ jobs:
       - name: Unit tests, lint and debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
-      - name: Check out the installed 2.1.4 baseline for upgrade testing
+      - name: Check out the installed 2.1.5 baseline for upgrade testing
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: b44004480aa85f113d7b2f9a8f99a4715b9d305a
+          ref: aa2c3b7d1a060fa6d79ccd211bb8bbc1be4cc57c
           path: .vault-upgrade-base
           persist-credentials: false
 

@@ -68,7 +68,7 @@ public final class VaultInstrumentedTest {
         android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             UiAutomation ui = runner.getUiAutomation();
-            tapCategory(scenario, "Alle Einträge ▾");
+            tapWindowText(ui, "Alle Einträge ▾", false);
             tapWindowText(ui, "Wunschliste", false);
             waitForText(scenario, "Wunschliste ▾");
             String[][] routes = {
@@ -79,7 +79,7 @@ public final class VaultInstrumentedTest {
                 {"Sammlung ergänzen", "Sammlung ergänzen", "Abbrechen"}
             };
             for (String[] route : routes) {
-                tapCategory(scenario, "Wunschliste ▾");
+                tapWindowText(ui, "Wunschliste ▾", false);
                 tapWindowText(ui, "Neues Album", false);
                 tapWindowText(ui, route[0] + ",", true);
                 awaitWindowText(ui, route[1], false);
@@ -87,14 +87,6 @@ public final class VaultInstrumentedTest {
                 waitForText(scenario, "Wunschliste ▾");
             }
         }
-    }
-
-    private static void tapCategory(ActivityScenario<MainActivity> scenario, String label) {
-        scenario.onActivity(activity -> {
-            View button = textView(activity.findViewById(android.R.id.content), label);
-            assertNotNull(button);
-            assertTrue(button.performClick());
-        });
     }
 
     private static AccessibilityNodeInfo windowText(UiAutomation ui, String expected, boolean prefix) {

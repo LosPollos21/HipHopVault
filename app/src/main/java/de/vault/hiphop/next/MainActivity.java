@@ -499,11 +499,11 @@ public final class MainActivity extends Activity {
     private void showCategories() {
         PopupMenu popup = new PopupMenu(this, filterButton, Gravity.START);
         Menu menu = popup.getMenu();
-        for (int i = 0; i < FILTERS.length; i++) menu.add(1, i + 1, i, FILTERS[i]);
+        final int newAlbum = FILTERS.length + 1;
+        menu.add(2, newAlbum, 0, "Neues Album");
+        for (int i = 0; i < FILTERS.length; i++) menu.add(1, i + 1, i + 1, FILTERS[i]);
         menu.setGroupCheckable(1, true, true);
         menu.findItem(filter + 1).setChecked(true);
-        final int newAlbum = FILTERS.length + 1;
-        menu.add(2, newAlbum, FILTERS.length, "Neues Album");
         if (android.os.Build.VERSION.SDK_INT >= 28) menu.setGroupDividerEnabled(true);
         popup.setOnMenuItemClickListener(item -> {
             if (item.getItemId() == newAlbum) showNewAlbum();

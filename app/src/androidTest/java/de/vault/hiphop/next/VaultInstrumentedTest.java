@@ -75,7 +75,7 @@ public final class VaultInstrumentedTest {
                 {"Manuell anlegen", "Album manuell hinzufügen", "Abbrechen"},
                 {"Album finden", "Album online finden", "Abbrechen"},
                 {"Barcode", "Barcode suchen", "Abbrechen"},
-                {"Aufträge", "Hintergrundaufträge", "Schließen"},
+                {"Aufträge", "Hintergrundaufträge", ""},
                 {"Sammlung ergänzen", "Sammlung ergänzen", "Abbrechen"}
             };
             for (String[] route : routes) {
@@ -83,7 +83,8 @@ public final class VaultInstrumentedTest {
                 tapWindowText(ui, "Neues Album", false);
                 tapWindowText(ui, route[0] + ",", true);
                 awaitWindowText(ui, route[1], false);
-                tapWindowText(ui, route[2], false);
+                if (route[2].isEmpty()) shell("input keyevent KEYCODE_BACK");
+                else tapWindowText(ui, route[2], false);
                 waitForText(scenario, "Wunschliste ▾");
             }
         }

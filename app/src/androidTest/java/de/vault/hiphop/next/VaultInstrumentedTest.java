@@ -100,10 +100,19 @@ public final class VaultInstrumentedTest {
     private static AccessibilityNodeInfo windowText(UiAutomation ui, String expected, boolean prefix) {
         AccessibilityNodeInfo root = ui.getRootInActiveWindow();
         if (root == null) return null;
-        for (AccessibilityNodeInfo candidate : root.findAccessibilityNodeInfosByText(expected)) {
+        // A custom card's accessible text is supplied by its delegate, not by a TextView.
+        java.util.ArrayDeque<AccessibilityNodeInfo> queue = new java.util.ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            AccessibilityNodeInfo candidate = queue.removeFirst();
             CharSequence actual = candidate.getText();
-            if (actual != null && (prefix ? actual.toString().startsWith(expected) : expected.equalsIgnoreCase(actual.toString()))) {
+            if (candidate.isVisibleToUser() && actual != null
+                    && (prefix ? actual.toString().startsWith(expected) : expected.equalsIgnoreCase(actual.toString()))) {
                 return candidate;
+            }
+            for (int i = 0; i < candidate.getChildCount(); i++) {
+                AccessibilityNodeInfo child = candidate.getChild(i);
+                if (child != null) queue.addLast(child);
             }
         }
         return null;

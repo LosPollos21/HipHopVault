@@ -45,7 +45,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.InputStreamReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.Collator;
@@ -69,7 +69,7 @@ public final class MainActivity extends Activity {
     private static final int GOLD = 0xffeac276, TEXT = 0xfffaf4e9, MUTED = 0xffbfb7aa, LINE = 0xff38312a;
     private static final int IMPORT = 110, EXPORT = 111, COVER = 112, LONG_RUN_NOTIFICATIONS = 114;
     static final int BARCODE = 113;
-    private static final int MAX_BACKUP = 48 * 1024 * 1024, MAX_COVER = 5 * 1024 * 1024;
+    private static final int MAX_COVER = 5 * 1024 * 1024;
     private static final String DISCOGS_ATTRIBUTION = "Data provided by Discogs";
     private static final String DISCOGS_NOTICE = "This application uses Discogs’ API but is not affiliated with, "
             + "sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.";
@@ -1138,7 +1138,8 @@ public final class MainActivity extends Activity {
 
     private void chooseExport() {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_TITLE, "HipHopVault-2.0-Sammlung.json");
+                .putExtra(Intent.EXTRA_TITLE, "HipHopVault-Sammlung-" + new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd_HHmmss", Locale.ROOT).format(new java.util.Date()) + ".json");
         launch(intent, EXPORT);
     }
 
@@ -1158,16 +1159,19 @@ public final class MainActivity extends Activity {
             return;
         }
         if (requestCode == COVER && resultCode != RESULT_OK) pendingCover = null;
-        if (resultCode != RESULT_OK || result == null || result.getData() == null) return;
-        Uri uri = result.getData();
-        if (!"content".equals(uri.getScheme())) return;
+        if (resultCode != RESULT_OK) return;
+        Uri uri = result == null ? null : result.getData();
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            if (requestCode == EXPORT) toast("Kein erreichbarer Speicherort. Wähle einen Ordner auf diesem Gerät.");
+            return;
+        }
         if (requestCode == IMPORT) {
             async(() -> {
-                byte[] contents;
-                try (InputStream input = getContentResolver().openInputStream(uri)) { contents = bytes(input, MAX_BACKUP); }
-                String json = new String(contents, StandardCharsets.UTF_8);
-                if (json.startsWith("\ufeff")) json = json.substring(1);
-                JSONObject count = store.importJson(json);
+                JSONObject count;
+                try (InputStream input = getContentResolver().openInputStream(uri)) {
+                    if (input == null) throw new IOException("Backup unavailable");
+                    count = store.readBackup(new InputStreamReader(input, StandardCharsets.UTF_8));
+                }
                 ui(() -> {
                     refresh(true);
                     new AlertDialog.Builder(this).setTitle("Import abgeschlossen")
@@ -1175,16 +1179,19 @@ public final class MainActivity extends Activity {
                                     + " Dubletten übersprungen\n" + count.optInt("invalid") + " ungültige Einträge")
                             .setPositiveButton("OK", null).show();
                 });
-            }, e -> toast("Import fehlgeschlagen: ungültiges JSON, eine zu große Datei oder kein Dateizugriff."));
+            }, e -> toast("Import fehlgeschlagen: ungültiges JSON oder kein Dateizugriff."));
         } else if (requestCode == EXPORT) {
+            toast("JSON-Sicherung wird geschrieben und geprüft …");
             async(() -> {
-                byte[] json = store.exportJson().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream output = getContentResolver().openOutputStream(uri, "wt")) {
-                    if (output == null) throw new IOException("Keine Ausgabedatei");
-                    output.write(json);
-                }
-                ui(() -> toast("JSON-Sicherung exportiert."));
-            }, e -> toast("JSON-Sicherung konnte nicht gespeichert werden."));
+                int count = VaultBackup.exportTo(store, getCacheDir(), getContentResolver(), uri);
+                ui(() -> new AlertDialog.Builder(this).setTitle("JSON-Sicherung gespeichert")
+                        .setMessage(count + " Einträge exportiert. Die gespeicherte Datei wurde geprüft.")
+                        .setPositiveButton("OK", null).show());
+            }, e -> new AlertDialog.Builder(this).setTitle("JSON-Sicherung nicht gespeichert")
+                    .setMessage("Die Datei konnte nicht vollständig geschrieben oder geprüft werden. "
+                            + "Verwende sie nicht als Backup. Wähle beim nächsten Versuch einen "
+                            + "lokalen Ordner wie Downloads. Deine Sammlung wurde nicht verändert.")
+                    .setPositiveButton("OK", null).show());
         } else if (requestCode == COVER) {
             CoverReceiver receiver = pendingCover;
             pendingCover = null;

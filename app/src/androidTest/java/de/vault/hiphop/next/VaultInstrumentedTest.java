@@ -431,6 +431,62 @@ public final class VaultInstrumentedTest {
         catch(IllegalArgumentException expected) { assertEquals(1,store.albums().size()); }
     }
 
+    @Test public void largeBackupRoundTripsThroughAndroidDownloadsWithLocalCovers() throws Exception {
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            org.junit.Assume.assumeTrue("Android Downloads provider requires API 29", false);
+            return;
+        }
+        char[] pixels = new char[650_000];
+        java.util.Arrays.fill(pixels, 'A');
+        String cover = "data:image/jpeg;base64," + new String(pixels);
+        for (int i = 0; i < 80; i++)
+            store.save(new JSONObject().put("artist", "Export Fixture").put("title", "Übung " + i)
+                    .put("format", "Vinyl").put("cover", cover).put("notes", "Line 1\nLine 2")
+                    .put("tracks", new JSONArray().put("Intro").put("Titelliste")));
+        android.content.ContentResolver resolver = context.getContentResolver();
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                "Vault-backup-test-" + SystemClock.elapsedRealtime() + ".json");
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/json");
+        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        assertNotNull(uri);
+        String restoreDb = "backup-restore-test.db";
+        context.deleteDatabase(restoreDb);
+        VaultStore restore = new VaultStore(context, restoreDb);
+        try {
+            assertEquals(80, VaultBackup.exportTo(store, context.getCacheDir(), resolver, uri));
+            try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "r")) {
+                assertNotNull(file);
+                assertTrue(file.getStatSize() > 48L * 1024 * 1024);
+            }
+            try (java.io.InputStream input = resolver.openInputStream(uri)) {
+                JSONObject result = restore.readBackup(new java.io.InputStreamReader(input,
+                        java.nio.charset.StandardCharsets.UTF_8));
+                assertEquals(80, result.getInt("added"));
+                assertEquals(0, result.getInt("invalid"));
+            }
+            JSONObject lastInExport = restore.album(80);
+            assertEquals("Übung 0", lastInExport.getString("title"));
+            assertEquals(cover, lastInExport.getString("cover"));
+            assertEquals("Line 1\nLine 2", lastInExport.getString("notes"));
+            assertEquals("Titelliste", lastInExport.getJSONArray("tracks").getString(1));
+            assertEquals(cover, store.album(1).getString("cover"));
+        } finally {
+            restore.closeForTest();
+            context.deleteDatabase(restoreDb);
+            resolver.delete(uri, null, null);
+        }
+    }
+
+    @Test public void malformedStreamRollsBackWithoutChangingTheCollection() throws Exception {
+        long intact = store.save(new JSONObject().put("artist", "Keep").put("title", "Original"));
+        assertThrows(IllegalArgumentException.class, () -> store.importJson(
+                "{\"albums\":[{\"artist\":\"Test\",\"title\":\"Do not keep\"}]} trailing"));
+        assertEquals(1, store.albums().size());
+        assertEquals("Original", store.album(intact).getString("title"));
+    }
+
     @Test public void workerPersistsRetryAndPartialMatchThenCreatesAlbumExactlyOnce() throws Exception {
         long id=store.queue(0,"Nas","Illmatic");
         assertEquals(id,store.queue(0,"NAS","illmatic"));

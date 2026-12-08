@@ -9,7 +9,13 @@ import android.database.sqlite.SQLiteOpenHelper;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
-import org.json.JSONTokener;
+import android.util.JsonReader;
+import android.util.JsonToken;
+import java.io.IOException;
+import java.io.Reader;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.io.Writer;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -191,45 +197,113 @@ public final class VaultStore {
     public void delete(long id) { database.getWritableDatabase().delete("albums","id=?",args(id)); }
 
     public String exportJson() {
-        JSONArray array = new JSONArray();
-        for (JSONObject album : albums()) {
-            album.remove("_scanEdition");
-            array.put(album);
-        }
-        JSONObject document = new JSONObject();
-        put(document,"version",2); put(document,"albums",array);
-        return document.toString();
+        StringWriter writer = new StringWriter();
+        try { writeBackup(writer); }
+        catch (IOException e) { throw new IllegalStateException(e); }
+        return writer.toString();
+    }
+
+    int writeBackup(Writer writer) throws IOException {
+        int count = 0;
+        SQLiteDatabase db = database.getReadableDatabase();
+        db.beginTransactionNonExclusive();
+        try {
+            writer.write("{\"version\":2,\"albums\":[");
+            try (Cursor cursor = db.rawQuery("SELECT id,json FROM albums ORDER BY id DESC", null)) {
+                while (cursor.moveToNext()) {
+                    JSONObject row = album(cursor);
+                    row.remove("_scanEdition");
+                    if (count > 0) writer.write(',');
+                    writer.write(row.toString());
+                    count++;
+                }
+            }
+            writer.write("]}");
+            db.setTransactionSuccessful();
+            return count;
+        } finally { db.endTransaction(); }
     }
 
     public JSONObject importJson(String text) {
-        JSONArray input;
-        try {
-            JSONTokener parser = new JSONTokener(text);
-            Object data = parser.nextValue();
-            if (parser.nextClean() != 0) throw new JSONException("Trailing content");
-            input = data instanceof JSONObject ? ((JSONObject) data).getJSONArray("albums") : (JSONArray) data;
-            if (input == null || input.length()>100_000) throw new JSONException("Invalid size");
-        } catch (JSONException | ClassCastException e) {
-            throw new IllegalArgumentException("Keine gültige Vault-Sicherungsdatei.");
-        }
-        int added=0, duplicates=0, invalid=0;
+        try { return readBackup(new StringReader(text)); }
+        catch (IOException e) { throw new IllegalArgumentException("Keine gültige Vault-Sicherungsdatei.", e); }
+    }
+
+    JSONObject readBackup(Reader source) throws IOException {
         SQLiteDatabase db = database.getWritableDatabase();
         db.beginTransaction();
-        try {
-            for (int i=0;i<input.length();i++) {
-                JSONObject row = input.optJSONObject(i);
-                if (row==null) { invalid++; continue; }
-                row.remove("_mbIdentity"); // Imported identifiers are not locally verified.
-                row.remove("_scanEdition");
-                try { writeAlbum(db,row,0); added++; }
-                catch (SQLiteConstraintException e) { duplicates++; }
-                catch (IllegalArgumentException e) { invalid++; }
+        try (JsonReader reader = new JsonReader(source)) {
+            JSONObject outcome = null;
+            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                outcome = readBackupAlbums(db, reader);
+            } else {
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    if ("albums".equals(reader.nextName())) {
+                        if (outcome != null) throw new IOException("Duplicate albums field");
+                        outcome = readBackupAlbums(db, reader);
+                    } else reader.skipValue();
+                }
+                reader.endObject();
             }
+            if (outcome == null || reader.peek() != JsonToken.END_DOCUMENT)
+                throw new IOException("Invalid backup");
             db.setTransactionSuccessful();
+            return outcome;
+        } catch (IllegalStateException | JSONException e) {
+            throw new IOException("Invalid backup", e);
         } finally { db.endTransaction(); }
-        JSONObject outcome = new JSONObject();
-        put(outcome,"added",added); put(outcome,"duplicates",duplicates); put(outcome,"invalid",invalid);
-        return outcome;
+    }
+
+    private static JSONObject readBackupAlbums(SQLiteDatabase db, JsonReader reader)
+            throws IOException, JSONException {
+        int added = 0, duplicates = 0, invalid = 0, count = 0;
+        reader.beginArray();
+        while (reader.hasNext()) {
+            if (++count > 100_000) throw new IOException("Too many albums");
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                reader.skipValue();
+                invalid++;
+                continue;
+            }
+            JSONObject row = new JSONObject();
+            reader.beginObject();
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if ("_mbIdentity".equals(name) || "_scanEdition".equals(name)
+                        || !java.util.Arrays.asList(FIELDS).contains(name)) {
+                    reader.skipValue();
+                    continue;
+                }
+                JsonToken kind = reader.peek();
+                if (kind == JsonToken.STRING) row.put(name, reader.nextString());
+                else if (kind == JsonToken.BOOLEAN) row.put(name, reader.nextBoolean());
+                else if (kind == JsonToken.NUMBER) {
+                    String number = reader.nextString();
+                    try { row.put(name, Long.parseLong(number)); }
+                    catch (NumberFormatException e) {
+                        double decimal = Double.parseDouble(number);
+                        if (Double.isFinite(decimal)) row.put(name, decimal);
+                    }
+                } else if (kind == JsonToken.BEGIN_ARRAY && "tracks".equals(name)) {
+                    JSONArray tracks = new JSONArray();
+                    reader.beginArray();
+                    while (reader.hasNext()) {
+                        if (reader.peek() == JsonToken.STRING && tracks.length() < 500)
+                            tracks.put(reader.nextString());
+                        else reader.skipValue();
+                    }
+                    reader.endArray();
+                    row.put(name, tracks);
+                } else reader.skipValue();
+            }
+            reader.endObject();
+            try { writeAlbum(db,row,0); added++; }
+            catch (SQLiteConstraintException e) { duplicates++; }
+            catch (IllegalArgumentException e) { invalid++; }
+        }
+        reader.endArray();
+        return new JSONObject().put("added", added).put("duplicates", duplicates).put("invalid", invalid);
     }
 
     static boolean missing(JSONObject a, String field) {

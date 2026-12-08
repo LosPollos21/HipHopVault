@@ -23,10 +23,9 @@ import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.LruCache;
 import android.view.Gravity;
+import android.view.Menu;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -36,7 +35,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.GridView;
 import android.widget.ScrollView;
-import android.widget.Spinner;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -84,9 +83,9 @@ public final class MainActivity extends Activity {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount() + key.length() * 2; }
     };
     private VaultStore store;
-    private TextView stats, jobsButton, empty, layoutButton;
+    private TextView stats, jobsSummary, empty, layoutButton;
     private EditText search;
-    private Spinner filterSelector;
+    private Button filterButton;
     private GridView list;
     private AlbumAdapter adapter;
     private List<JSONObject> albums = Collections.emptyList();
@@ -138,18 +137,12 @@ public final class MainActivity extends Activity {
         Button menu = button("Menü", false, this::showMenu);
         head.addView(menu, new LinearLayout.LayoutParams(-2, dp(46)));
         root.addView(head);
-        stats = label("2.0   /   SAMMLUNG", 12, MUTED);
+        stats = label("SAMMLUNG", 11, MUTED);
         stats.setLetterSpacing(.08f);
         add(root, stats, 5);
 
-        LinearLayout actions = row();
-        actions.addView(button("+  Album finden", true, this::onlineDialog), weighted());
-        LinearLayout.LayoutParams second = weighted();
-        second.leftMargin = dp(8);
-        actions.addView(button("Barcode", false, this::barcodeDialog), second);
-        add(root, actions, 16);
-
-        search = field("Suche: Künstler, Album, Track …", "", false);
+        search = field("Sammlung durchsuchen …", "", false);
+        search.setContentDescription("Sammlung durchsuchen: Künstler, Album oder Track");
         search.setSingleLine(true);
         search.setInputType(InputType.TYPE_CLASS_TEXT);
         search.setText(state == null ? "" : state.getString("query", ""));
@@ -158,31 +151,17 @@ public final class MainActivity extends Activity {
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderAlbums(); }
             @Override public void afterTextChanged(Editable s) {}
         });
-        add(root, search, 12);
+        add(root, search, 15);
 
         LinearLayout options = row();
         options.setGravity(Gravity.CENTER_VERTICAL);
-        Spinner selector = spinner(FILTERS);
-        filterSelector = selector;
-        filter = state == null ? 0 : state.getInt("filter", 0);
-        selector.setSelection(filter);
-        selector.setContentDescription("Sammlungsfilter");
-        selector.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> v, View cell, int index, long id) {
-                filter = index;
-                renderAlbums();
-            }
-            @Override public void onNothingSelected(AdapterView<?> v) {}
-        });
-        options.addView(selector, weighted());
-        jobsButton = button("Aufträge", false, this::jobsDialog);
-        LinearLayout.LayoutParams jp = new LinearLayout.LayoutParams(-2, dp(44));
-        jp.leftMargin = dp(8);
-        options.addView(jobsButton, jp);
-        add(root, options, 9);
-        LinearLayout viewOptions = row();
+        filter = checkedIndex(state == null ? 0 : state.getInt("filter", 0), FILTERS.length);
+        filterButton = button("", false, this::showCategories);
+        updateCategoryLabel();
+        options.addView(filterButton, new LinearLayout.LayoutParams(0, -2, 1.15f));
+
         grid = getPreferences(MODE_PRIVATE).getBoolean("coverGrid", false);
-        sort = Math.max(0, Math.min(SORTS.length - 1, getPreferences(MODE_PRIVATE).getInt("albumSort", 0)));
+        sort = checkedIndex(getPreferences(MODE_PRIVATE).getInt("albumSort", 0), SORTS.length);
         layoutButton = button(grid ? "Liste anzeigen" : "Cover-Raster", false, () -> {
             grid = !grid;
             getPreferences(MODE_PRIVATE).edit().putBoolean("coverGrid", grid).apply();
@@ -190,20 +169,18 @@ public final class MainActivity extends Activity {
             configureLayout();
             list.setSelection(0);
         });
-        viewOptions.addView(layoutButton, weighted());
-        Spinner sorter = spinner(SORTS);
-        sorter.setSelection(sort);
-        sorter.setContentDescription("Alben sortieren");
-        sorter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> v, View cell, int index, long id) {
-                sort = index;
-                getPreferences(MODE_PRIVATE).edit().putInt("albumSort", sort).apply();
-                renderAlbums();
-            }
-            @Override public void onNothingSelected(AdapterView<?> v) {}
-        });
-        viewOptions.addView(sorter, weighted());
-        add(root, viewOptions, 3);
+        LinearLayout.LayoutParams layoutParams = weighted();
+        layoutParams.leftMargin = dp(6);
+        options.addView(layoutButton, layoutParams);
+        Button sortButton = button("⇅", false, () -> {});
+        sortButton.setOnClickListener(this::showSortMenu);
+        sortButton.setTextSize(20);
+        sortButton.setContentDescription("Alben sortieren");
+        sortButton.setTooltipText("Alben sortieren");
+        LinearLayout.LayoutParams sortParams = new LinearLayout.LayoutParams(dp(48), -2);
+        sortParams.leftMargin = dp(6);
+        options.addView(sortButton, sortParams);
+        add(root, options, 8);
 
         FrameLayout listings = new FrameLayout(this);
         LinearLayout.LayoutParams listingParams = new LinearLayout.LayoutParams(-1, 0, 1);
@@ -270,7 +247,7 @@ public final class MainActivity extends Activity {
                     searchIndex = currentIndex;
                     renderAlbums();
                 }
-                renderJobsButton();
+                renderJobsSummary();
                 renderJobsPanel();
             });
         }, error -> {
@@ -318,7 +295,7 @@ public final class MainActivity extends Activity {
         }
         List<JSONObject> shown = searchIndex.search(q, this::visibleAlbum, order);
         stats.setText(count + " IN DER SAMMLUNG" + "   /   " + wish + " AUF DER WUNSCHLISTE");
-        empty.setText(albums.isEmpty() ? "Deine Sammlung ist noch leer.\nFinde ein Album oder importiere eine JSON-Sicherung über das Menü."
+        empty.setText(albums.isEmpty() ? "Deine Sammlung ist noch leer.\nTippe auf ▾ und wähle „Neues Album“.\nEine JSON-Sicherung importierst du über „Menü“."
                 : q.isEmpty() ? "Keine Alben für diese Auswahl." : "Kein Treffer für „" + q + "“.");
         if (!q.isEmpty()) stats.append("   ·   " + shown.size() + " TREFFER");
         adapter.items = shown;
@@ -369,8 +346,7 @@ public final class MainActivity extends Activity {
             String gtin = BarcodeDecoder.normalizeGtin(value(code));
             if (gtin == null) { code.setError("Gültigen EAN- oder UPC-Barcode eingeben"); return; }
             dialog.dismiss();
-            filter = 0;
-            filterSelector.setSelection(0);
+            setCategory(0);
             search.setText(gtin);
         }), 8);
         dialog.show();
@@ -505,15 +481,127 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private static int checkedIndex(int value, int size) {
+        return value >= 0 && value < size ? value : 0;
+    }
+
+    private void updateCategoryLabel() {
+        filterButton.setText(FILTERS[filter] + " ▾");
+        filterButton.setContentDescription("Kategorien: " + FILTERS[filter]);
+    }
+
+    private void setCategory(int category) {
+        filter = category;
+        updateCategoryLabel();
+        renderAlbums();
+    }
+
+    private void showCategories() {
+        PopupMenu popup = new PopupMenu(this, filterButton, Gravity.START);
+        Menu menu = popup.getMenu();
+        for (int i = 0; i < FILTERS.length; i++) menu.add(1, i + 1, i, FILTERS[i]);
+        menu.setGroupCheckable(1, true, true);
+        menu.findItem(filter + 1).setChecked(true);
+        final int newAlbum = FILTERS.length + 1;
+        menu.add(2, newAlbum, FILTERS.length, "Neues Album");
+        if (android.os.Build.VERSION.SDK_INT >= 28) menu.setGroupDividerEnabled(true);
+        popup.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == newAlbum) showNewAlbum();
+            else setCategory(item.getItemId() - 1);
+            return true;
+        });
+        popup.show();
+    }
+
+    private void showSortMenu(View anchor) {
+        PopupMenu popup = new PopupMenu(this, anchor, Gravity.END);
+        Menu menu = popup.getMenu();
+        for (int i = 0; i < SORTS.length; i++) menu.add(1, i + 1, i, SORTS[i]);
+        menu.setGroupCheckable(1, true, true);
+        menu.findItem(sort + 1).setChecked(true);
+        popup.setOnMenuItemClickListener(item -> {
+            sort = item.getItemId() - 1;
+            getPreferences(MODE_PRIVATE).edit().putInt("albumSort", sort).apply();
+            renderAlbums();
+            list.setSelection(0);
+            return true;
+        });
+        popup.show();
+    }
+
+    private void showNewAlbum() {
+        LinearLayout body = dialogBody();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Neues Album")
+                .setView(scroller(body)).setNegativeButton("Schließen", null).create();
+        sectionLabel(body, "ALBUM HINZUFÜGEN", 3);
+        albumAction(body, "Manuell anlegen", "Albumdaten und Cover selbst wählen",
+                dialog, () -> editDialog(null), true);
+        albumAction(body, "Album finden", "Nach Künstler und Titel online suchen",
+                dialog, this::onlineDialog, false);
+        albumAction(body, "Barcode", "Strichcode scannen oder eingeben",
+                dialog, this::barcodeDialog, false);
+
+        sectionLabel(body, "HINTERGRUND", 16);
+        jobsSummary = albumAction(body, "Aufträge", "", dialog, this::jobsDialog, false);
+        TextView summary = jobsSummary;
+        renderJobsSummary();
+        albumAction(body, "Sammlung ergänzen", "Fehlende Angaben nachschlagen lassen",
+                dialog, this::enrichDialog, false);
+        dialog.setOnDismissListener(ignored -> { if (jobsSummary == summary) jobsSummary = null; });
+        dialog.show();
+    }
+
+    private void sectionLabel(LinearLayout body, String title, int margin) {
+        TextView text = label(title, 11, GOLD);
+        text.setLetterSpacing(.15f);
+        text.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        if (android.os.Build.VERSION.SDK_INT >= 28) text.setAccessibilityHeading(true);
+        add(body, text, margin);
+    }
+
+    private TextView albumAction(LinearLayout parent, String title, String subtitle, AlertDialog dialog,
+                                 Runnable open, boolean featured) {
+        LinearLayout card = row();
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(13), dp(10), dp(13), dp(10));
+        card.setMinimumHeight(dp(54));
+        card.setBackground(new RippleDrawable(ColorStateList.valueOf(0x35eac276),
+                surface(featured ? 0xff2b2319 : PANEL2, 11, featured ? 0xff735831 : LINE), null));
+        LinearLayout labels = column();
+        TextView heading = label(title, 15, featured ? GOLD : TEXT);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        labels.addView(heading);
+        TextView detail = label(subtitle, 13, MUTED);
+        labels.addView(detail);
+        card.addView(labels, weighted());
+        TextView arrow = label("›", 22, GOLD);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.addView(arrow);
+        card.setFocusable(true);
+        card.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+                info.setText(title + ", " + detail.getText());
+            }
+        });
+        labels.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        card.setOnClickListener(v -> {
+            dialog.dismiss();
+            open.run();
+        });
+        add(parent, card, 6);
+        return detail;
+    }
+
     private void showMenu() {
-        String[] options = {"Album manuell hinzufügen", "Fehlende Albumdaten ergänzen", "JSON importieren", "JSON exportieren", "Discogs-Token einstellen", "Über Hip-Hop Vault 2.0"};
+        String[] options = {"JSON importieren", "JSON exportieren", "Discogs-Token einstellen", "Über Hip-Hop Vault 2.0"};
         new AlertDialog.Builder(this).setTitle("Dein Vault").setItems(options, (d, choice) -> {
             switch (choice) {
-                case 0: editDialog(null); break;
-                case 1: enrichDialog(); break;
-                case 2: chooseImport(); break;
-                case 3: chooseExport(); break;
-                case 4: tokenDialog(); break;
+                case 0: chooseImport(); break;
+                case 1: chooseExport(); break;
+                case 2: tokenDialog(); break;
                 default:
                     new AlertDialog.Builder(this).setTitle("Hip-Hop Vault 2.0")
                             .setMessage("Diese App hat einen eigenen Speicher. Deine alte App und ihre Sammlung bleiben unverändert.\n\n"
@@ -580,9 +668,11 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private void renderJobsButton() {
+    private void renderJobsSummary() {
+        if (jobsSummary == null) return;
         int n = jobs.open();
-        jobsButton.setText(n == 0 ? "Aufträge" : "Aufträge · " + n);
+        jobsSummary.setText(n == 0 ? "Fortschritt und letzte Ergebnisse"
+                : n == 1 ? "1 offene Suche" : n + " offene Suchen");
     }
 
     private void confirmLongRun() {
@@ -878,7 +968,7 @@ public final class MainActivity extends Activity {
         CheckBox favorite = check("Als Favorit markieren", old.optBoolean("favorite"));
         add(body, wish, 8);
         add(body, favorite, 0);
-        CheckBox enrich = check("Fehlende Angaben online ergänzen", seed == null);
+        CheckBox enrich = check("Fehlende Angaben online ergänzen", false);
         if (original == null) add(body, enrich, 6);
 
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(original == null ? (seed == null ? "Album manuell hinzufügen" : "Ausgabe übernehmen") : "Album bearbeiten")
@@ -1310,15 +1400,6 @@ public final class MainActivity extends Activity {
         caption.setLabelFor(e.getId());
         add(body, e, 4);
         return e;
-    }
-    private Spinner spinner(String[] options) {
-        Spinner spinner = new Spinner(this);
-        ArrayAdapter<String> values = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, options);
-        values.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(values);
-        spinner.setPadding(dp(7), dp(3), dp(7), dp(3));
-        spinner.setMinimumHeight(dp(48));
-        return spinner;
     }
     private CheckBox check(String label, boolean checked) {
         CheckBox checkbox = new CheckBox(this);

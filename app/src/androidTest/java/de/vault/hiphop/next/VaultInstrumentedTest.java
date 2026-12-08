@@ -1,6 +1,7 @@
 package de.vault.hiphop.next;
 
 import static org.junit.Assert.*;
+import android.app.UiAutomation;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -12,6 +13,7 @@ import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.ViewGroup;
 import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -54,9 +56,74 @@ public final class VaultInstrumentedTest {
             scenario.onActivity(activity->{
                 View content=activity.findViewById(android.R.id.content);
                 assertTrue(containsText(content,"Hip-Hop Vault"));
-                assertTrue(containsText(content,"+  Album finden"));
+                assertTrue(containsText(content,"Alle Einträge ▾"));
+                for (String action : new String[]{"+  Album finden", "Album finden", "Barcode", "Aufträge", "Neues Album"}) {
+                    assertFalse("Unexpected action on the home screen: " + action, containsText(content, action));
+                }
             });
         }
+    }
+
+    @Test public void albumToolsOpenFromTheCategoryDropdownWithoutChangingTheFilter() throws Exception {
+        android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
+        try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+            UiAutomation ui = runner.getUiAutomation();
+            tapCategory(scenario, "Alle Einträge ▾");
+            tapWindowText(ui, "Wunschliste", false);
+            waitForText(scenario, "Wunschliste ▾");
+            String[][] routes = {
+                {"Manuell anlegen", "Album manuell hinzufügen", "Abbrechen"},
+                {"Album finden", "Album online finden", "Abbrechen"},
+                {"Barcode", "Barcode suchen", "Abbrechen"},
+                {"Aufträge", "Hintergrundaufträge", "Schließen"},
+                {"Sammlung ergänzen", "Sammlung ergänzen", "Abbrechen"}
+            };
+            for (String[] route : routes) {
+                tapCategory(scenario, "Wunschliste ▾");
+                tapWindowText(ui, "Neues Album", false);
+                tapWindowText(ui, route[0] + ",", true);
+                awaitWindowText(ui, route[1], false);
+                tapWindowText(ui, route[2], false);
+                waitForText(scenario, "Wunschliste ▾");
+            }
+        }
+    }
+
+    private static void tapCategory(ActivityScenario<MainActivity> scenario, String label) {
+        scenario.onActivity(activity -> {
+            View button = textView(activity.findViewById(android.R.id.content), label);
+            assertNotNull(button);
+            assertTrue(button.performClick());
+        });
+    }
+
+    private static AccessibilityNodeInfo windowText(UiAutomation ui, String expected, boolean prefix) {
+        AccessibilityNodeInfo root = ui.getRootInActiveWindow();
+        if (root == null) return null;
+        for (AccessibilityNodeInfo candidate : root.findAccessibilityNodeInfosByText(expected)) {
+            CharSequence actual = candidate.getText();
+            if (actual != null && (prefix ? actual.toString().startsWith(expected) : expected.equalsIgnoreCase(actual.toString()))) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo awaitWindowText(UiAutomation ui, String expected, boolean prefix) {
+        long deadline = SystemClock.elapsedRealtime() + 8_000;
+        do {
+            AccessibilityNodeInfo match = windowText(ui, expected, prefix);
+            if (match != null) return match;
+            SystemClock.sleep(120);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Text not shown in window: " + expected);
+    }
+
+    private static void tapWindowText(UiAutomation ui, String expected, boolean prefix) {
+        AccessibilityNodeInfo node = awaitWindowText(ui, expected, prefix);
+        while (node != null && !node.isClickable()) node = node.getParent();
+        assertNotNull("No tappable element for " + expected, node);
+        assertTrue("Cannot tap " + expected, node.performAction(AccessibilityNodeInfo.ACTION_CLICK));
     }
 
     @Test public void searchesTheCollectionAndKeepsMatchesInCoverView() throws Exception {

@@ -2,6 +2,12 @@
 
 Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Tape). Nur der Branch `vault-2.0` enthält diese Version. Die ZIP-Dateien der früheren Versionen sind unveränderte Archive.
 
+## Neuerung in 2.1.5
+
+- Die Startseite zeigt zuerst die Sammlung. Katalogsuche, Barcode und Aufträge stehen nicht mehr in der Startansicht.
+- Unter **Kategorien ▾ → Neues Album** findest du **Manuell anlegen**, **Album finden**, **Barcode**, **Aufträge** und **Sammlung ergänzen**. „Neues Album“ ändert den aktiven Sammlungsfilter nicht.
+- Beim manuellen Anlegen ist die Online-Ergänzung standardmäßig aus. Vorhandene Alben und Cover werden durch das Update nicht geändert.
+
 ## Neuerung in 2.1.4
 
 - Ein langsamer Katalogaufruf hält die beiden übrigen Plätze im Suchlauf nicht mehr an. Kataloglimits bleiben unverändert.
@@ -34,8 +40,8 @@ Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Ta
 
 - Android 8.0 oder neuer. Paket: `de.vault.hiphop.vault20`. Die reguläre Alt-App (`de.vault.hiphop`) und die frühere Vorschau (`de.vault.hiphop.next`) können parallel installiert bleiben. Vault 2.0 liest keine ihrer Datenbanken oder Dateien. Keine der älteren Apps muss deinstalliert werden.
 - In der bisherigen App freiwillig exportierte JSON-Backups lassen sich über **Menü → JSON importieren** in die neue App **kopieren**. Vault 2.0 unterstützt das alte Album-Array und die Hülle mit `albums`. Import fügt Einträge hinzu, überspringt Dubletten und überschreibt keine vorhandenen Einträge. Keine Zugangsdaten sind im Export enthalten.
-- **Album finden** startet die Suche nach Künstler und Albumtitel, **Manuell** erfasst eine bestimmte eigene Ausgabe und ergänzt fehlende Felder auf Wunsch im Hintergrund. Unterschiedliche Formate, Pressungen und die Wunschliste bleiben separat. Metadaten ergänzen leere Felder; eigene Fotos werden nicht ersetzt.
-- **Aufträge** zeigt Suchfortschritt und Fehler. Android WorkManager führt netzgebundene Arbeiten auch ohne sichtbare App aus. Datenbank und WorkManager behalten Aufträge bei einem Prozessabbruch oder Neustart. Netzprobleme werden mit exponentieller Wartezeit bis zu sechs Mal versucht; anschließend kann der Auftrag manuell erneut gestartet werden. Android kann Arbeit bei Doze, fehlendem Netz oder restriktiven Akku-Einstellungen verschieben. Nach einem expliziten Force Stop muss die App einmal wieder geöffnet werden.
+- **Neues Album → Album finden** startet die Suche nach Künstler und Albumtitel, **Manuell anlegen** erfasst eine bestimmte eigene Ausgabe und ergänzt fehlende Felder auf Wunsch im Hintergrund. Unterschiedliche Formate, Pressungen und die Wunschliste bleiben separat. Metadaten ergänzen leere Felder; eigene Fotos werden nicht ersetzt.
+- **Neues Album → Aufträge** zeigt Suchfortschritt und Fehler. Android WorkManager führt netzgebundene Arbeiten auch ohne sichtbare App aus. Datenbank und WorkManager behalten Aufträge bei einem Prozessabbruch oder Neustart. Netzprobleme werden mit exponentieller Wartezeit bis zu sechs Mal versucht; anschließend kann der Auftrag manuell erneut gestartet werden. Android kann Arbeit bei Doze, fehlendem Netz oder restriktiven Akku-Einstellungen verschieben. Nach einem expliziten Force Stop muss die App einmal wieder geöffnet werden.
 
 ## Datenquellen
 

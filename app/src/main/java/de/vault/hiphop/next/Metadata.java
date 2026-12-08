@@ -251,6 +251,7 @@ final class Metadata {
                 if (!seen.add("mb:" + id)) continue;
                 JSONObject data = mbRelease(row, row, name, releaseTitle, false);
                 addMbEdition(data, row);
+                if (!barcode.isEmpty()) data.remove("year");
                 put(data, "year", year(row.optString("date")));
                 JSONObject medium = array(row, "media").optJSONObject(0);
                 if (!has(data, "format") && medium != null
@@ -385,6 +386,81 @@ final class Metadata {
     }
 
     private record Choice(JSONObject data, int score) {}
+
+    static boolean verifiedBarcodeCandidate(JSONObject candidate, String barcode) {
+        return sameBarcode(barcode, candidate.optString("barcode"))
+                && (mbid(candidate.optString("musicBrainzReleaseId")) || candidate.optLong("discogsReleaseId") > 0)
+                && !normalize(candidate.optString("artist")).isEmpty()
+                && !normalize(candidate.optString("title")).isEmpty();
+    }
+
+    static JSONObject singleBarcodeCandidate(List<JSONObject> results, String barcode) {
+        if (results.size() != 1) return null;
+        JSONObject candidate = results.get(0);
+        return verifiedBarcodeCandidate(candidate, barcode) ? candidate : null;
+    }
+
+    static String scannedEditionIdentity(JSONObject album) {
+        return Identity.albumKey(album.optString("artist"), album.optString("title"))
+                + "|" + normalizeBarcode(album.optString("barcode"))
+                + "|" + album.optString("musicBrainzReleaseId") + "|" + album.optLong("discogsReleaseId");
+    }
+
+    static JSONObject scannedEditionDetails(JSONObject album, String token, CatalogRequest request)
+            throws IOException, JSONException {
+        if (!scannedEditionIdentity(album).equals(album.optString("_scanEdition"))) return null;
+        String code = normalizeBarcode(album.optString("barcode"));
+        if (!verifiedBarcodeCandidate(album, code)) return null;
+        String artist = album.getString("artist"), title = album.getString("title");
+        JSONObject result = new JSONObject().put("_scanEdition", album.getString("_scanEdition"));
+        var failed = new java.util.LinkedHashMap<String, String>();
+        String mb = album.optString("musicBrainzReleaseId");
+        if (mbid(mb)) {
+            boolean verified = false;
+            try {
+                JSONObject detail = request.read(MB + "release/" + mb
+                        + "?fmt=json&inc=recordings+labels+artist-credits+release-groups", "");
+                verified = detail != null && mb.equals(detail.optString("id"))
+                        && sameBarcode(code, detail.optString("barcode"));
+                if (verified) {
+                    JSONObject data = mbRelease(detail, detail, artist, title, false);
+                    data.remove("year");
+                    put(data, "year", year(detail.optString("date")));
+                    merge(result, data);
+                }
+            } catch (IOException | JSONException e) {
+                failed.put("MusicBrainz", safeFailure(e));
+            }
+            // Only archive art from the exact release, never another pressing or release group.
+            if (verified && !has(album, "cover")) {
+                try { merge(result, coverArt("release", mb, request)); }
+                catch (IOException | JSONException e) { failed.put("Cover Art Archive", safeFailure(e)); }
+            }
+        }
+        long dc = album.optLong("discogsReleaseId");
+        if (dc > 0 && (!has(album, "tracks") && !has(result, "tracks")
+                || !has(album, "label") && !has(result, "label")
+                || !has(album, "year") && !has(result, "year")
+                || !has(album, "format") && !has(result, "format"))) {
+            if (token == null || token.trim().isEmpty()) result.put("discogsAuthRequired", true);
+            else try {
+                JSONObject detail = request.read(DISCOGS + "releases/" + dc, token.trim());
+                if (detail != null && detail.optLong("id") == dc
+                        && discogsIdentifiersMatch(detail, code))
+                    merge(result, discogsRelease(detail, artist, title, dc));
+            } catch (CredentialException denied) {
+                result.put("discogsAuthRequired", true);
+            } catch (IOException | JSONException e) {
+                failed.put("Discogs", safeFailure(e));
+            }
+        }
+        if (!failed.isEmpty()) {
+            List<String> names = new ArrayList<>();
+            failed.forEach((source, reason) -> names.add(source + (reason.isEmpty() ? "" : " (" + reason + ")")));
+            result.put("retry", true).put("retrySources", String.join(", ", names));
+        }
+        return result;
+    }
 
     static JSONObject editionDetails(JSONObject candidate, String discogsToken) throws IOException, JSONException {
         return editionDetails(candidate, discogsToken, Metadata::interactiveJson);

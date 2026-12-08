@@ -20,7 +20,7 @@ public final class VaultStore {
     private static volatile Database singleton;
     private static final String[] FIELDS = {"artist","title","year","label","format","tracks","cover","barcode",
             "condition","pressing","price","value","notes","wish","favorite","source","coverSource",
-            "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired", "_mbIdentity"};
+            "coverPixels","providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired", "_mbIdentity", "_scanEdition"};
     private static final String[] ENRICH = {"year","label","format","tracks","source",
             "providerLink","itunesUrl","musicBrainzUrl","discogsUrl","musicBrainzReleaseId","musicBrainzReleaseGroupId","discogsReleaseId","itunesCollectionId","discogsAuthRequired"};
     private static final int MAX_ALBUM_CHARS = 1_500_000;
@@ -87,15 +87,54 @@ public final class VaultStore {
                 merged.remove("coverPixels"); merged.remove("coverSource"); merged.remove("providerLink");
             }
             String identity = Metadata.coverIdentity(merged);
-            for(String key: FIELDS) if(!"_mbIdentity".equals(key) && candidate.has(key)) {
+            String scannedIdentity = Metadata.scannedEditionIdentity(merged);
+            for(String key: FIELDS) if(!"_mbIdentity".equals(key) && !"_scanEdition".equals(key) && candidate.has(key)) {
                 if(candidate.isNull(key)) merged.remove(key); else put(merged,key,candidate.opt(key));
             }
             if (!identity.equals(Metadata.coverIdentity(merged))) merged.remove("_mbIdentity");
+            if (merged.has("_scanEdition") && (!identity.equals(Metadata.coverIdentity(merged))
+                    || !scannedIdentity.equals(Metadata.scannedEditionIdentity(merged))))
+                put(merged, "_scanEdition", "edited");
             long saved = writeAlbum(db,merged,id);
             db.setTransactionSuccessful();
             return saved;
         } catch (SQLiteConstraintException e) {
             throw new IllegalArgumentException("Dieses Album ist in dieser Ausgabe schon gespeichert.");
+        } finally { db.endTransaction(); }
+    }
+
+    record ScannedAlbum(long albumId, boolean added) {}
+
+    ScannedAlbum saveScanned(String barcode, JSONObject candidate) {
+        if (!Metadata.verifiedBarcodeCandidate(candidate, barcode))
+            throw new IllegalArgumentException("Kein bestätigter Barcode-Treffer.");
+        JSONObject entry = new JSONObject();
+        for (String field : FIELDS)
+            if (candidate.has(field) && !"_mbIdentity".equals(field) && !"_scanEdition".equals(field))
+                put(entry, field, candidate.opt(field));
+        entry.remove("id");
+        put(entry, "wish", false);
+        put(entry, "barcode", barcode);
+        put(entry, "_scanEdition", Metadata.scannedEditionIdentity(entry));
+        String edition = Identity.editionKey(entry.optString("artist"), entry.optString("title"),
+                entry.optString("format"), entry.optString("pressing"), false);
+        SQLiteDatabase db = database.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            try (Cursor c = db.rawQuery("SELECT id,json,edition_key FROM albums", null)) {
+                while (c.moveToNext()) {
+                    JSONObject saved = album(c);
+                    if (edition.equals(c.getString(2))
+                            || Metadata.sameBarcode(barcode, saved.optString("barcode"))) {
+                        db.setTransactionSuccessful();
+                        return new ScannedAlbum(saved.optLong("id"), false);
+                    }
+                }
+            }
+            long id = writeAlbum(db, entry, 0);
+            queue(db, id, entry.optString("artist"), entry.optString("title"));
+            db.setTransactionSuccessful();
+            return new ScannedAlbum(id, true);
         } finally { db.endTransaction(); }
     }
 
@@ -153,7 +192,10 @@ public final class VaultStore {
 
     public String exportJson() {
         JSONArray array = new JSONArray();
-        for (JSONObject album : albums()) array.put(album);
+        for (JSONObject album : albums()) {
+            album.remove("_scanEdition");
+            array.put(album);
+        }
         JSONObject document = new JSONObject();
         put(document,"version",2); put(document,"albums",array);
         return document.toString();
@@ -178,6 +220,7 @@ public final class VaultStore {
                 JSONObject row = input.optJSONObject(i);
                 if (row==null) { invalid++; continue; }
                 row.remove("_mbIdentity"); // Imported identifiers are not locally verified.
+                row.remove("_scanEdition");
                 try { writeAlbum(db,row,0); added++; }
                 catch (SQLiteConstraintException e) { duplicates++; }
                 catch (IllegalArgumentException e) { invalid++; }
@@ -279,23 +322,28 @@ public final class VaultStore {
     }
 
     long queue(long albumId,String artist,String title) {
+        SQLiteDatabase db = database.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            long id = queue(db, albumId, artist, title);
+            db.setTransactionSuccessful();
+            return id;
+        } finally { db.endTransaction(); }
+    }
+
+    private static long queue(SQLiteDatabase db, long albumId, String artist, String title) {
         requireIdentity(artist,title);
         String activeKey = jobKey(albumId,artist,title);
-        SQLiteDatabase db = database.getWritableDatabase();
         ContentValues v = new ContentValues();
         if(albumId>0) v.put("album_id",albumId);
         v.put("artist",artist.trim()); v.put("title",title.trim()); v.put("active_key",activeKey);
         v.put("status","pending"); v.put("updated",System.currentTimeMillis());
-        db.beginTransaction();
-        try {
-            long id = db.insertWithOnConflict("jobs",null,v,SQLiteDatabase.CONFLICT_IGNORE);
-            if (id < 0) try (Cursor c = db.rawQuery("SELECT id FROM jobs WHERE active_key=?",new String[]{activeKey})) {
-                if (!c.moveToFirst()) throw new IllegalStateException("Auftrag konnte nicht gespeichert werden.");
-                id=c.getLong(0);
-            }
-            db.setTransactionSuccessful();
-            return id;
-        } finally { db.endTransaction(); }
+        long id = db.insertWithOnConflict("jobs",null,v,SQLiteDatabase.CONFLICT_IGNORE);
+        if (id < 0) try (Cursor c = db.rawQuery("SELECT id FROM jobs WHERE active_key=?",new String[]{activeKey})) {
+            if (!c.moveToFirst()) throw new IllegalStateException("Auftrag konnte nicht gespeichert werden.");
+            id=c.getLong(0);
+        }
+        return id;
     }
 
     List<Long> cancelOpen(long onlyId) {
@@ -393,8 +441,10 @@ public final class VaultStore {
                 state(db,id,"not_found","Kein eindeutiger Treffer. Künstler und Titel prüfen.",true);
             } else {
                 JSONObject current=albumId>0?readAlbum(db,albumId):new JSONObject();
-                if (albumId>0 && !Identity.albumKey(artist,title).equals(
-                        Identity.albumKey(current.optString("artist"),current.optString("title")))) {
+                if (albumId > 0 && (!Identity.albumKey(artist,title).equals(
+                        Identity.albumKey(current.optString("artist"),current.optString("title")))
+                        || data.has("_scanEdition") && !data.optString("_scanEdition")
+                        .equals(current.optString("_scanEdition")))) {
                     state(db,id,"complete","Album wurde während der Suche bearbeitet.",true);
                 } else {
                     Object[] beforeFields = new Object[CHANGE_FIELDS.length];
@@ -402,7 +452,7 @@ public final class VaultStore {
                     if (albumId==0) { put(current,"artist",artist); put(current,"title",title); }
                     for (String f:ENRICH) if(missing(current,f)&&!missing(data,f)) put(current,f,data.opt(f));
                     if (!missing(data,"cover") && (missing(current,"cover") ||
-                            (!current.optString("cover").startsWith("data:") && current.optInt("coverPixels")>0 &&
+                            (!data.has("_scanEdition") && !current.optString("cover").startsWith("data:") && current.optInt("coverPixels")>0 &&
                                     data.optInt("coverPixels")>current.optInt("coverPixels")))) {
                         for (String key : new String[]{"cover","coverPixels","coverSource"})
                             if (data.has(key)) put(current,key,data.opt(key)); else current.remove(key);

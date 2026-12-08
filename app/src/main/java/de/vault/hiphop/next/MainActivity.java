@@ -67,7 +67,8 @@ import javax.net.ssl.HttpsURLConnection;
 public final class MainActivity extends Activity {
     private static final int BG = 0xff101012, PANEL = 0xff19191d, PANEL2 = 0xff232328;
     private static final int GOLD = 0xffeac276, TEXT = 0xfffaf4e9, MUTED = 0xffbfb7aa, LINE = 0xff38312a;
-    private static final int IMPORT = 110, EXPORT = 111, COVER = 112, BARCODE = 113, LONG_RUN_NOTIFICATIONS = 114;
+    private static final int IMPORT = 110, EXPORT = 111, COVER = 112, LONG_RUN_NOTIFICATIONS = 114;
+    static final int BARCODE = 113;
     private static final int MAX_BACKUP = 48 * 1024 * 1024, MAX_COVER = 5 * 1024 * 1024;
     private static final String DISCOGS_ATTRIBUTION = "Data provided by Discogs";
     private static final String DISCOGS_NOTICE = "This application uses Discogs’ API but is not affiliated with, "
@@ -379,7 +380,7 @@ public final class MainActivity extends Activity {
             if (Metadata.sameBarcode(barcode, entry.optString("barcode"))) local.add(entry);
         }
         if (local.isEmpty()) {
-            findEditions("", "", barcode);
+            findEditions("", "", barcode, true);
             return;
         }
         LinearLayout body = dialogBody();
@@ -420,6 +421,10 @@ public final class MainActivity extends Activity {
     }
 
     private void findEditions(String artist, String title, String barcode) {
+        findEditions(artist, title, barcode, false);
+    }
+
+    private void findEditions(String artist, String title, String barcode, boolean addScanned) {
         if (catalogCall != null) { toast("Eine Online-Suche läuft bereits."); return; }
         boolean byCode = !barcode.isEmpty();
         Metadata.CancelToken call = new Metadata.CancelToken();
@@ -434,7 +439,10 @@ public final class MainActivity extends Activity {
                 List<JSONObject> results = Metadata.searchCandidates(artist, title, byCode ? barcode : null, token,
                         call.request(true));
                 ui(() -> {
-                    if (finishCatalog(call, progress)) showEditions(results, artist, title, barcode);
+                    if (!finishCatalog(call, progress)) return;
+                    JSONObject unique = addScanned ? Metadata.singleBarcodeCandidate(results, barcode) : null;
+                    if (unique != null) addScannedAlbum(barcode, unique);
+                    else showEditions(results, artist, title, barcode, addScanned);
                 });
             } catch (Exception error) {
                 String sources = error instanceof Metadata.CatalogUnavailable unavailable ? unavailable.sources : "";
@@ -486,10 +494,37 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Eingabe ändern", (d, w) -> onlineDialog(artist, title)).show();
     }
 
-    private void showEditions(List<JSONObject> results, String artist, String title, String barcode) {
+    private void addScannedAlbum(String barcode, JSONObject candidate) {
+        async(() -> {
+            VaultStore.ScannedAlbum saved = store.saveScanned(barcode, candidate);
+            if (saved.added()) {
+                try { VaultJobs.schedule(getApplicationContext()); }
+                catch (RuntimeException ignored) { /* The persisted job is recovered by the queue. */ }
+            }
+            ui(() -> {
+                refresh(true);
+                if (saved.added()) {
+                    toast(candidate.optString("title") + " hinzugefügt. Details werden geladen.");
+                } else {
+                    toast("Schon gespeichert. Der Eintrag blieb unverändert.");
+                }
+            });
+        }, error -> {
+            new AlertDialog.Builder(this).setTitle("Album nicht gespeichert")
+                    .setMessage("Versuch es erneut oder lege das Album manuell mit dem Barcode an.")
+                    .setNegativeButton("Schließen", null)
+                    .setPositiveButton("Manuell", (d, w) -> manualEdition(
+                            candidate.optString("artist"), candidate.optString("title"), barcode)).show();
+        });
+    }
+
+    private void showEditions(List<JSONObject> results, String artist, String title, String barcode,
+            boolean addScanned) {
         if (results.isEmpty()) { noEditions(artist, title, barcode, false, ""); return; }
         LinearLayout body = dialogBody();
-        body.addView(label("Wähle die Ausgabe, die zu deiner Platte oder CD passt. Gespeichert wird erst nach Bestätigung.", 14, MUTED));
+        body.addView(label(addScanned
+                ? "Mehrere passende Ausgaben. Tippe auf deine Ausgabe, um sie hinzuzufügen."
+                : "Wähle die Ausgabe, die zu deiner Platte oder CD passt. Gespeichert wird erst nach Bestätigung.", 14, MUTED));
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Passende Ausgaben")
                 .setView(scroller(body)).setNegativeButton("Schließen", null).create();
         for (JSONObject candidate : results) {
@@ -510,7 +545,8 @@ public final class MainActivity extends Activity {
             tile.setPadding(dp(9), dp(6), dp(9), dp(8));
             add(tile, button(heading, false, () -> {
                 dialog.dismiss();
-                loadSelectedEdition(candidate);
+                if (addScanned) addScannedAlbum(barcode, candidate);
+                else loadSelectedEdition(candidate);
             }), 0);
             if (!caption.isEmpty()) add(tile, label(caption, 13, MUTED), 3);
             if (!current.isEmpty()) add(tile, label(current, 13, GOLD), 3);
@@ -1115,7 +1151,10 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, result);
         if (requestCode == BARCODE) {
             String code = result == null ? null : result.getStringExtra(BarcodeScannerActivity.EXTRA_BARCODE);
-            barcodeDialog(resultCode == RESULT_OK && code != null ? code : "");
+            String normalized = BarcodeDecoder.normalizeGtin(code);
+            if (resultCode == RESULT_OK && normalized != null && !normalized.isEmpty())
+                findBarcode(normalized);
+            else barcodeDialog();
             return;
         }
         if (requestCode == COVER && resultCode != RESULT_OK) pendingCover = null;

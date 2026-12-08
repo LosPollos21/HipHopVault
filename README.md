@@ -33,7 +33,7 @@ Native Android-App zur privaten Verwaltung einer Hip-Hop-Sammlung (CD, Vinyl, Ta
 
 - Die Sammlungssuche priorisiert genaue Treffer, versteht Varianten wie 2 Pac / 2Pac / Tupac und versucht eine kleine Tippfehlerkorrektur, wenn es keine genauen Treffer gibt. Auch Titelliste, Pressung, Format und Barcode sind durchsuchbar.
 - Zwischen Liste und Cover-Raster wechseln; nach Künstler, Album oder Jahr sortieren und z. B. die Wunschliste oder Einträge ohne Cover filtern. Wunschlisten-Ausgaben können in die Sammlung verschoben werden.
-- Unter **Album finden** passende Ausgaben in den Katalogen ansehen und ausdrücklich bestätigen, oder eine Suche im Hintergrund starten. Unter **Barcode** EAN/UPC eingeben oder mit der Kamera lokal scannen; erst eine Online-Suche fragt den Katalog ab.
+- Unter **Album finden** passende Ausgaben in den Katalogen ansehen und ausdrücklich bestätigen, oder eine Suche im Hintergrund starten. Unter **Barcode** EAN/UPC eingeben oder scannen. Ein eindeutiger Katalogtreffer wird direkt gespeichert, bei mehreren Ausgaben wählst du die passende aus. Ein Hintergrundauftrag lädt Titel, Label, Jahr, Format und das Cover der bestätigten Ausgabe, sofern verfügbar. Vorhandene Alben werden beim Scan nicht überschrieben; ohne bestätigten Treffer bleibt der Barcode für manuelles Anlegen verfügbar.
 - Die Auftragsliste unterscheidet ergänzte Alben, unveränderte Ergebnisse und fehlgeschlagene Suchen. Unter **Letzte Ergebnisse** steht, welche Angaben ergänzt wurden. Alte Ergebnisse ohne solche Angaben werden nicht nachträglich umgedeutet.
 
 ## Installation und Sammlung

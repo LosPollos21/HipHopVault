@@ -95,6 +95,59 @@ public final class CatalogSearchTest {
         assertEquals("MusicBrainz (Zeitüberschreitung)", failure.sources);
     }
 
+    @Test public void onlyOneValidatedBarcodeResultCanBeAutomaticallyAdded() throws Exception {
+        JSONObject one = new JSONObject().put("artist", "2Pac").put("title", "Album")
+                .put("barcode", "0" + UPC).put("musicBrainzReleaseId", RELEASE_A);
+        JSONObject other = new JSONObject(one.toString()).put("musicBrainzReleaseId", RELEASE_B);
+        assertSame(one, Metadata.singleBarcodeCandidate(List.of(one), UPC));
+        assertNull(Metadata.singleBarcodeCandidate(List.of(one, other), UPC));
+        assertNull(Metadata.singleBarcodeCandidate(List.of(one), "4006381333931"));
+        assertNull(Metadata.singleBarcodeCandidate(List.of(), UPC));
+    }
+
+    @Test public void scannedEditionFetchesOnlyItsValidatedBarcodeAndExactCover() throws Exception {
+        JSONObject album = new JSONObject().put("artist", "2Pac").put("title", "Album")
+                .put("barcode", UPC).put("musicBrainzReleaseId", RELEASE_A);
+        album.put("_scanEdition", Metadata.scannedEditionIdentity(album));
+        JSONObject mismatch = Metadata.scannedEditionDetails(album, "", (url, token) -> {
+            assertTrue(url.contains("/release/" + RELEASE_A + "?"));
+            return release(RELEASE_A, "2Pac", "Album", "4006381333931", "US", "CD");
+        });
+        assertFalse(mismatch.has("cover"));
+        assertFalse(mismatch.has("tracks"));
+        var result = Metadata.scannedEditionDetails(album, "", (url, token) -> {
+            if (url.contains("/release/" + RELEASE_A + "?"))
+                return release(RELEASE_A, "2Pac", "Album", UPC, "US", "CD");
+            assertEquals("https://coverartarchive.org/release/" + RELEASE_A, url);
+            return null;
+        });
+        assertEquals("1998", result.getString("year"));
+        assertFalse(result.has("cover"));
+        assertFalse(result.optBoolean("retry"));
+    }
+
+    @Test public void scannedEditionKeepsOtherDetailsWhileExactCoverWillRetry() throws Exception {
+        JSONObject album = new JSONObject().put("artist", "2Pac").put("title", "Album")
+                .put("barcode", UPC).put("musicBrainzReleaseId", RELEASE_A);
+        album.put("_scanEdition", Metadata.scannedEditionIdentity(album));
+        JSONObject result = Metadata.scannedEditionDetails(album, "", (url, token) -> {
+            if (url.startsWith("https://coverartarchive.org/release/"))
+                throw new java.net.SocketTimeoutException("fixture");
+            JSONObject release = release(RELEASE_A, "2Pac", "Album", UPC, "US", "CD");
+            release.getJSONArray("media").getJSONObject(0).put("tracks",
+                    new JSONArray().put(new JSONObject().put("title", "Matching track")));
+            return release;
+        });
+        assertTrue(result.optBoolean("retry"));
+        assertEquals("Cover Art Archive (Zeitüberschreitung)", result.getString("retrySources"));
+        assertEquals("Matching track", result.getJSONArray("tracks").getString(0));
+        album.put("barcode", "4006381333931");
+        assertNull(Metadata.scannedEditionDetails(album, "", (url, token) -> {
+            fail("Edited barcode must not trigger a request");
+            return null;
+        }));
+    }
+
     @Test public void titleSearchKeepsOnlyExactMatchesButAcceptsArtistSpelling() throws Exception {
         List<JSONObject> choices = Metadata.searchCandidates("2 Pac", "Album", null, "", (url, token) -> {
             assertTrue(URLDecoder.decode(url, StandardCharsets.UTF_8).contains("artist:\"2Pac\""));

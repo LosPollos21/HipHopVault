@@ -93,8 +93,15 @@ public final class QueueWorker extends Worker {
         drain(store, stopped, deadline, update, (id, artist, title, call) -> {
             JSONObject job = store.readJob(id);
             JSONObject album = job == null ? null : store.album(job.optLong("albumId"));
-            return Metadata.lookup(artist, title, token, album, store.partial(id), call.request(false));
+            return lookupAlbum(album, artist, title, token, store.partial(id), call.request(false));
         });
+    }
+
+    static JSONObject lookupAlbum(JSONObject album, String artist, String title, String token,
+            JSONObject previous, Metadata.CatalogRequest request) throws java.io.IOException, org.json.JSONException {
+        if (album != null && album.has("_scanEdition"))
+            return Metadata.scannedEditionDetails(album, token, request);
+        return Metadata.lookup(artist, title, token, album, previous, request);
     }
 
     interface JobLookup {

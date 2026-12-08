@@ -18,6 +18,7 @@ import android.view.ViewGroup;
 import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.work.ListenableWorker;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -98,9 +99,8 @@ public final class VaultInstrumentedTest {
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             UiAutomation ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
             waitForText(scenario, "Offline Match");
-            openBarcodeDialog(ui);
-            enterBarcode(ui, upc);
-            tapWindowText(ui, "Suchen", false);
+            scenario.onActivity(activity -> activity.onActivityResult(MainActivity.BARCODE,
+                    android.app.Activity.RESULT_OK, new Intent().putExtra(BarcodeScannerActivity.EXTRA_BARCODE, upc)));
             awaitWindowText(ui, "In deiner Sammlung gefunden", false);
             awaitWindowText(ui, "Barcode Fixture · Offline Match", true);
             // Android may render ß as SS in the all-caps dialog button.
@@ -116,6 +116,51 @@ public final class VaultInstrumentedTest {
             appStore.delete(album);
             appStore.closeForTest();
         }
+    }
+
+    @Test public void exactScanSavesOnceAndQueuesMatchingTracksAndCover() throws Exception {
+        String code = "012345678905";
+        String release = "10000000-0000-0000-0000-000000000001";
+        JSONObject candidate = new JSONObject().put("artist", "Barcode Fixture").put("title", "Exact Pressing")
+                .put("barcode", "0" + code).put("musicBrainzReleaseId", release);
+        assertThrows(IllegalArgumentException.class, () -> store.saveScanned("4006381333931", candidate));
+        VaultStore.ScannedAlbum saved = store.saveScanned(code, candidate);
+        assertTrue(saved.added());
+        assertEquals(code, store.album(saved.albumId()).getString("barcode"));
+        assertFalse(store.saveScanned("0" + code, candidate).added());
+        assertEquals(1, store.albums().size());
+        long job = store.queue(saved.albumId(), "Barcode Fixture", "Exact Pressing");
+        assertEquals(1, store.queueEntries().size());
+        JSONObject detail = new JSONObject().put("id", release).put("barcode", code).put("date", "1998-01-02")
+                .put("media", new JSONArray().put(new JSONObject().put("format", "CD").put("tracks",
+                        new JSONArray().put(new JSONObject().put("title", "Exact Track")))));
+        Metadata.CatalogRequest response = (url, token) -> {
+            if (url.startsWith("https://musicbrainz.org/ws/2/release/" + release + "?")) return detail;
+            assertEquals("https://coverartarchive.org/release/" + release, url);
+            return new JSONObject().put("images", new JSONArray().put(new JSONObject().put("front", true)
+                    .put("thumbnails", new JSONObject().put("1200", "https://archive.org/exact.jpg"))));
+        };
+        AlbumWorker.process(store, job, (artist, title) ->
+                QueueWorker.lookupAlbum(store.album(saved.albumId()), artist, title, "", null, response), () -> false);
+        JSONObject filled = store.album(saved.albumId());
+        assertEquals("Exact Track", filled.getJSONArray("tracks").getString(0));
+        assertEquals("https://archive.org/exact.jpg", filled.getString("cover"));
+        assertEquals("1998", filled.getString("year"));
+        assertEquals("enriched", store.readJob(job).getString("status"));
+        assertFalse(store.exportJson().contains("_scanEdition"));
+    }
+
+    @Test public void scanningDoesNotOverwriteAnExistingManuallyCorrectedEntry() throws Exception {
+        String code = "012345678905";
+        long original = store.save(new JSONObject().put("artist", "Existing").put("title", "Manually corrected")
+                .put("barcode", code).put("cover", "https://archive.org/mycover.jpg"));
+        VaultStore.ScannedAlbum result = store.saveScanned("0" + code, new JSONObject()
+                .put("artist", "Different artist").put("title", "Different release")
+                .put("barcode", "0" + code).put("discogsReleaseId", 42));
+        assertFalse(result.added());
+        assertEquals(original, result.albumId());
+        assertEquals("https://archive.org/mycover.jpg", store.album(original).getString("cover"));
+        assertTrue(store.queueEntries().isEmpty());
     }
 
     private static void openBarcodeDialog(UiAutomation ui) {

@@ -103,7 +103,8 @@ public final class VaultInstrumentedTest {
             tapWindowText(ui, "Suchen", false);
             awaitWindowText(ui, "In deiner Sammlung gefunden", false);
             awaitWindowText(ui, "Barcode Fixture · Offline Match", true);
-            tapWindowText(ui, "Schließen", false);
+            // Android may render ß as SS in the all-caps dialog button.
+            shell("input keyevent KEYCODE_BACK");
 
             openBarcodeDialog(ui);
             enterBarcode(ui, upc);

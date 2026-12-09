@@ -20,6 +20,7 @@ import android.os.PowerManager;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.text.TextUtils;
 import android.util.Base64;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -74,6 +75,9 @@ public final class MainActivity extends Activity {
     private static final String DISCOGS_NOTICE = "This application uses Discogs’ API but is not affiliated with, "
             + "sponsored or endorsed by Discogs. ‘Discogs’ is a trademark of Zink Media, LLC.";
     private static final String[] FILTERS = {"Alle Einträge", "Sammlung", "Wunschliste", "Favoriten", "Vinyl", "CD", "Tape", "Ohne Cover"};
+    private static final int ALL = 0, VINYL = 4, CD = 5;
+    private static final int[] QUICK_FILTERS = {ALL, VINYL, CD};
+    private static final String[] QUICK_LABELS = {"Alle", "Vinyl", "CD"};
     private static final String[] SORTS = {"Neueste zuerst", "Künstler A–Z", "Album A–Z", "Jahr (neu → alt)"};
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService data = Executors.newSingleThreadExecutor();
@@ -87,6 +91,7 @@ public final class MainActivity extends Activity {
     private TextView stats, jobsSummary, empty, layoutButton;
     private EditText search;
     private Button filterButton;
+    private final Button[] quickButtons = new Button[QUICK_FILTERS.length];
     private GridView list;
     private AlbumAdapter adapter;
     private List<JSONObject> albums = Collections.emptyList();
@@ -95,6 +100,8 @@ public final class MainActivity extends Activity {
     private boolean foreground, querying;
     private int filter, sort;
     private boolean grid;
+    private long restoredAlbumId;
+    private int restoredTop;
     private String jobFingerprint;
     private LinearLayout jobPanel;
     private final Runnable tick = new Runnable() {
@@ -108,6 +115,12 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = new VaultStore(getApplicationContext());
+        filter = checkedIndex(getPreferences(MODE_PRIVATE).getInt("albumFilter", ALL), FILTERS.length);
+        if (state != null) {
+            filter = checkedIndex(state.getInt("filter", filter), FILTERS.length);
+            restoredAlbumId = state.getLong("visibleAlbumId");
+            restoredTop = state.getInt("visibleTop");
+        }
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         LinearLayout root = column();
@@ -149,14 +162,27 @@ public final class MainActivity extends Activity {
         search.setText(state == null ? "" : state.getString("query", ""));
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderAlbums(); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                renderAlbums();
+                if (list != null) list.setSelection(0);
+            }
             @Override public void afterTextChanged(Editable s) {}
         });
-        add(root, search, 15);
+        add(root, search, 12);
+
+        LinearLayout formats = row();
+        for (int i = 0; i < QUICK_FILTERS.length; i++) {
+            int category = QUICK_FILTERS[i];
+            Button choice = button(QUICK_LABELS[i], false, () -> setCategory(category));
+            quickButtons[i] = choice;
+            LinearLayout.LayoutParams slot = weighted();
+            if (i > 0) slot.leftMargin = dp(6);
+            formats.addView(choice, slot);
+        }
+        add(root, formats, 7);
 
         LinearLayout options = row();
         options.setGravity(Gravity.CENTER_VERTICAL);
-        filter = checkedIndex(state == null ? 0 : state.getInt("filter", 0), FILTERS.length);
         filterButton = button("", false, this::showCategories);
         updateCategoryLabel();
         options.addView(filterButton, new LinearLayout.LayoutParams(0, -2, 1.15f));
@@ -164,11 +190,13 @@ public final class MainActivity extends Activity {
         grid = getPreferences(MODE_PRIVATE).getBoolean("coverGrid", false);
         sort = checkedIndex(getPreferences(MODE_PRIVATE).getInt("albumSort", 0), SORTS.length);
         layoutButton = button(grid ? "Liste anzeigen" : "Cover-Raster", false, () -> {
+            long anchor = firstVisibleAlbumId();
             grid = !grid;
             getPreferences(MODE_PRIVATE).edit().putBoolean("coverGrid", grid).apply();
             layoutButton.setText(grid ? "Liste anzeigen" : "Cover-Raster");
             configureLayout();
-            list.setSelection(0);
+            adapter.notifyDataSetChanged();
+            restoreAlbumPosition(anchor, list.getPaddingTop());
         });
         LinearLayout.LayoutParams layoutParams = weighted();
         layoutParams.leftMargin = dp(6);
@@ -193,6 +221,7 @@ public final class MainActivity extends Activity {
         list.setPadding(0, 0, 0, dp(8));
         adapter = new AlbumAdapter();
         configureLayout();
+        list.setAdapter(adapter);
         list.setOnItemClickListener((parent, view, position, id) -> detailDialog(adapter.items.get(position)));
         listings.addView(list, new FrameLayout.LayoutParams(-1, -1));
         empty = label("Sammlung wird geladen …", 15, MUTED);
@@ -227,6 +256,9 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("query", search.getText().toString());
         out.putInt("filter", filter);
+        out.putLong("visibleAlbumId", firstVisibleAlbumId());
+        View first = list.getChildAt(0);
+        out.putInt("visibleTop", first == null ? list.getPaddingTop() : first.getTop());
         super.onSaveInstanceState(out);
     }
 
@@ -258,10 +290,23 @@ public final class MainActivity extends Activity {
     }
 
     private void configureLayout() {
-        list.setNumColumns(grid ? GridView.AUTO_FIT : 1);
-        list.setColumnWidth(dp(145));
-        list.setHorizontalSpacing(grid ? dp(9) : 0);
-        list.setAdapter(adapter);
+        list.setNumColumns(grid ? 2 : 1);
+        list.setHorizontalSpacing(grid ? dp(10) : 0);
+        list.setVerticalSpacing(grid ? dp(10) : 0);
+    }
+
+    private long firstVisibleAlbumId() {
+        int position = list.getFirstVisiblePosition();
+        return position >= 0 && position < adapter.getCount() ? adapter.getItemId(position) : 0;
+    }
+
+    private void restoreAlbumPosition(long id, int top) {
+        if (id == 0) return;
+        for (int i = 0; i < adapter.getCount(); i++) {
+            if (adapter.getItemId(i) != id) continue;
+            list.setSelectionFromTop(grid ? i - i % 2 : i, top - list.getPaddingTop());
+            break;
+        }
     }
 
     private boolean visibleAlbum(JSONObject album) {
@@ -301,6 +346,10 @@ public final class MainActivity extends Activity {
         if (!q.isEmpty()) stats.append("   ·   " + shown.size() + " TREFFER");
         adapter.items = shown;
         adapter.notifyDataSetChanged();
+        if (restoredAlbumId != 0 && !albums.isEmpty()) {
+            restoreAlbumPosition(restoredAlbumId, restoredTop);
+            restoredAlbumId = 0;
+        }
     }
 
     private void onlineDialog() { onlineDialog("", ""); }
@@ -587,14 +636,26 @@ public final class MainActivity extends Activity {
     }
 
     private void updateCategoryLabel() {
-        filterButton.setText(FILTERS[filter] + " ▾");
+        boolean quick = filter == ALL || filter == VINYL || filter == CD;
+        filterButton.setText((quick ? "Kategorien" : FILTERS[filter]) + " ▾");
         filterButton.setContentDescription("Kategorien: " + FILTERS[filter]);
+        for (int i = 0; i < quickButtons.length; i++) {
+            Button button = quickButtons[i];
+            boolean selected = filter == QUICK_FILTERS[i];
+            button.setSelected(selected);
+            button.setTextColor(selected ? 0xff221b0d : TEXT);
+            button.setBackground(new RippleDrawable(ColorStateList.valueOf(selected ? 0x30000000 : 0x35eac276),
+                    surface(selected ? GOLD : PANEL, 11, selected ? Color.TRANSPARENT : LINE), null));
+        }
     }
 
     private void setCategory(int category) {
+        if (filter == category) return;
         filter = category;
+        getPreferences(MODE_PRIVATE).edit().putInt("albumFilter", filter).apply();
         updateCategoryLabel();
         renderAlbums();
+        list.setSelection(0);
     }
 
     private void showCategories() {
@@ -935,7 +996,9 @@ public final class MainActivity extends Activity {
             image.setClipToOutline(true);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             image.setContentDescription("Cover: " + album.optString("title"));
-            body.addView(image, new LinearLayout.LayoutParams(-1, dp(232)));
+            int side = Math.min(dp(304), getResources().getDisplayMetrics().widthPixels - dp(104));
+            LinearLayout.LayoutParams hero = new LinearLayout.LayoutParams(-1, Math.max(dp(120), side));
+            body.addView(image, hero);
             loadArt(image, cover, 1200);
         }
         TextView artist = label(album.optString("artist"), 17, GOLD);
@@ -945,11 +1008,11 @@ public final class MainActivity extends Activity {
                 album.optBoolean("wish") ? "Wunschliste" : "", album.optBoolean("favorite") ? "★ Favorit" : "");
         if (!tags.isEmpty()) add(body, label(tags, 14, MUTED), 6);
         details(body, "Pressung", album.optString("pressing"));
+        details(body, "Titelliste", tracks(album));
         details(body, "Barcode", album.optString("barcode"));
         details(body, "Zustand", album.optString("condition"));
         details(body, "Kaufpreis", album.optString("price"));
         details(body, "Wert", album.optString("value"));
-        details(body, "Titelliste", tracks(album));
         details(body, "Notizen", album.optString("notes"));
         details(body, "Datenquellen", join(" · ", album.optString("source"), album.optString("coverSource")));
         String discogs = discogsUrl(album);
@@ -1222,33 +1285,40 @@ public final class MainActivity extends Activity {
         @Override public Object getItem(int position) { return items.get(position); }
         @Override public long getItemId(int position) { return items.get(position).optLong("id"); }
         @Override public boolean hasStableIds() { return true; }
+        @Override public int getViewTypeCount() { return 2; }
+        @Override public int getItemViewType(int position) { return grid ? 1 : 0; }
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             Row holder;
             if (recycled == null) {
                 LinearLayout shell = column();
-                shell.setPadding(0, 0, 0, dp(7));
+                if (!grid) shell.setPadding(0, 0, 0, dp(7));
                 LinearLayout tile = grid ? column() : row();
                 tile.setGravity(grid ? Gravity.START : Gravity.CENTER_VERTICAL);
-                tile.setPadding(dp(9), dp(9), dp(12), dp(9));
+                tile.setPadding(dp(grid ? 5 : 9), dp(grid ? 5 : 9), dp(grid ? 5 : 12), dp(grid ? 8 : 9));
                 tile.setBackground(new RippleDrawable(ColorStateList.valueOf(0x28eac276), surface(PANEL, 15, LINE), null));
                 shell.addView(tile, new LinearLayout.LayoutParams(-1, -2));
-                ImageView image = new ImageView(MainActivity.this);
+                ImageView image = grid ? new SquareCoverView() : new ImageView(MainActivity.this);
                 image.setBackground(surface(PANEL2, 8, LINE));
                 image.setClipToOutline(true);
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                tile.addView(image, new LinearLayout.LayoutParams(grid ? -1 : dp(62), grid ? dp(126) : dp(62)));
+                tile.addView(image, new LinearLayout.LayoutParams(grid ? -1 : dp(62), grid ? -2 : dp(62)));
                 LinearLayout caption = column();
                 LinearLayout.LayoutParams caps = grid ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1);
-                if (grid) caps.topMargin = dp(7); else caps.leftMargin = dp(12);
+                if (grid) {
+                    caps.topMargin = dp(7);
+                    caption.setPadding(dp(4), 0, dp(4), 0);
+                } else caps.leftMargin = dp(12);
                 tile.addView(caption, caps);
-                TextView title = label("", 17, TEXT);
+                TextView title = label("", grid ? 15 : 17, TEXT);
                 title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                 title.setMaxLines(2);
+                title.setEllipsize(TextUtils.TruncateAt.END);
                 if (grid) title.setMinLines(2);
                 caption.addView(title);
-                TextView artist = label("", 14, GOLD);
+                TextView artist = label("", grid ? 13 : 14, GOLD);
                 artist.setMaxLines(1);
+                artist.setEllipsize(TextUtils.TruncateAt.END);
                 add(caption, artist, 3);
                 TextView meta = label("", 12, MUTED);
                 meta.setMaxLines(1);
@@ -1270,13 +1340,23 @@ public final class MainActivity extends Activity {
             String meta = join(" · ", album.optString("format"), album.optString("year"),
                     album.optBoolean("wish") ? "Wunschliste" : "", album.optBoolean("favorite") ? "★ Favorit" : "");
             holder.meta.setText(meta);
-            holder.meta.setVisibility(meta.isEmpty() ? (grid ? View.INVISIBLE : View.GONE) : View.VISIBLE);
+            holder.meta.setVisibility(grid || meta.isEmpty() ? View.GONE : View.VISIBLE);
             String link = discogsUrl(album);
             holder.attribution.setVisibility(link.isEmpty() ? (grid ? View.INVISIBLE : View.GONE) : View.VISIBLE);
             holder.attribution.setOnClickListener(link.isEmpty() ? null : v -> openLink(Uri.parse(link)));
             holder.attribution.setFocusable(false);
-            loadArt(holder.image, displayedCover(album), 192);
+            loadArt(holder.image, displayedCover(album), grid ? 384 : 192);
             return recycled;
+        }
+    }
+
+    private final class SquareCoverView extends ImageView {
+        SquareCoverView() { super(MainActivity.this); }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int side = View.MeasureSpec.getSize(widthSpec);
+            int exact = View.MeasureSpec.makeMeasureSpec(side, View.MeasureSpec.EXACTLY);
+            super.onMeasure(exact, exact);
         }
     }
 

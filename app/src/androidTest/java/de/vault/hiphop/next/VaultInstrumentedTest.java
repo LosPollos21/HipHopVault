@@ -16,6 +16,8 @@ import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.ViewGroup;
 import android.widget.TextView;
+import android.widget.GridView;
+import android.widget.ImageView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.work.ListenableWorker;
 import org.json.JSONArray;
@@ -34,6 +36,11 @@ public final class VaultInstrumentedTest {
 
     @Before public void open() {
         context=ApplicationProvider.getApplicationContext();
+        // Keep these scenarios independent now that collection filters persist across launches.
+        String prefs = new android.content.ComponentName(context, MainActivity.class).getShortClassName();
+        if (prefs.startsWith(".")) prefs = prefs.substring(1);
+        context.getSharedPreferences(prefs, Context.MODE_PRIVATE).edit()
+                .remove("albumFilter").remove("coverGrid").remove("albumSort").commit();
         context.deleteDatabase(DB);
         store=new VaultStore(context,DB);
     }
@@ -57,7 +64,7 @@ public final class VaultInstrumentedTest {
             scenario.onActivity(activity->{
                 View content=activity.findViewById(android.R.id.content);
                 assertTrue(containsText(content,"Hip-Hop Vault"));
-                assertTrue(containsText(content,"Alle Einträge ▾"));
+                assertTrue(containsText(content,"Kategorien ▾"));
                 for (String action : new String[]{"+  Album finden", "Album finden", "Barcode", "Aufträge", "Neues Album"}) {
                     assertFalse("Unexpected action on the home screen: " + action, containsText(content, action));
                 }
@@ -69,7 +76,7 @@ public final class VaultInstrumentedTest {
         android.app.Instrumentation runner = InstrumentationRegistry.getInstrumentation();
         try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
             UiAutomation ui = runner.getUiAutomation();
-            tapWindowText(ui, "Alle Einträge ▾", false);
+            tapWindowText(ui, "Kategorien ▾", false);
             tapWindowText(ui, "Wunschliste", false);
             waitForText(scenario, "Wunschliste ▾");
             String[][] routes = {
@@ -164,7 +171,7 @@ public final class VaultInstrumentedTest {
     }
 
     private static void openBarcodeDialog(UiAutomation ui) {
-        tapWindowText(ui, "Alle Einträge ▾", false);
+        tapWindowText(ui, "Kategorien ▾", false);
         tapWindowText(ui, "Neues Album", false);
         tapWindowText(ui, "Barcode,", true);
         awaitWindowText(ui, "Barcode suchen", false);
@@ -264,6 +271,125 @@ public final class VaultInstrumentedTest {
             appStore.delete(wanted);
             appStore.delete(other);
         }
+    }
+
+    @Test public void filtersByFormatAndRemembersTheSquareCoverViewOnRelaunch() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        long vinyl = appStore.save(new JSONObject().put("artist", "Format Fixture").put("title", "Record Fixture")
+                .put("format", "Vinyl").put("pressing", "First Pressing").put("tracks", "Intro Fixture"));
+        long cd = appStore.save(new JSONObject().put("artist", "Format Fixture").put("title", "Disc Fixture")
+                .put("format", "CD"));
+        try {
+            try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+                waitForText(scenario, "Disc Fixture");
+                tapQuickFilter(scenario, "Vinyl");
+                waitForText(scenario, "Record Fixture");
+                scenario.onActivity(activity -> {
+                    View root = activity.findViewById(android.R.id.content);
+                    assertFalse(containsText(root, "Disc Fixture"));
+                    assertTrue(textView(root, "Cover-Raster").performClick());
+                });
+            }
+            try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+                waitForText(scenario, "Record Fixture");
+                scenario.onActivity(activity -> {
+                    View root = activity.findViewById(android.R.id.content);
+                    assertFalse(containsText(root, "Disc Fixture"));
+                    assertTrue(textView(root, "Vinyl").isSelected());
+                    assertNotNull(textView(root, "Liste anzeigen"));
+                    GridView grid = findByClass(root, GridView.class);
+                    assertNotNull(grid);
+                    assertEquals(2, grid.getNumColumns());
+                    ImageView cover = findByClass(grid.getChildAt(0), ImageView.class);
+                    assertNotNull(cover);
+                    assertTrue(cover.getWidth() > 0);
+                    assertEquals(cover.getWidth(), cover.getHeight());
+                    int position = grid.getFirstVisiblePosition();
+                    assertTrue(grid.performItemClick(grid.getChildAt(0), position, grid.getItemIdAtPosition(position)));
+                });
+                UiAutomation ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+                awaitWindowText(ui, "First Pressing", false);
+                awaitWindowText(ui, "Intro Fixture", false);
+                awaitWindowText(ui, "Bearbeiten", false);
+                shell("input keyevent KEYCODE_BACK");
+                waitForText(scenario, "Record Fixture");
+                tapQuickFilter(scenario, "CD");
+                waitForText(scenario, "Disc Fixture");
+                scenario.onActivity(activity ->
+                        assertFalse(containsText(activity.findViewById(android.R.id.content), "Record Fixture")));
+                tapQuickFilter(scenario, "Alle");
+                waitForText(scenario, "Record Fixture");
+            }
+        } finally {
+            appStore.delete(vinyl);
+            appStore.delete(cd);
+        }
+    }
+
+    @Test public void keepsPlaceWhenClosingAlbumAndRecreatingCollection() throws Exception {
+        VaultStore appStore = new VaultStore(context);
+        long[] seeded = new long[24];
+        try {
+            for (int i = 0; i < seeded.length; i++) {
+                seeded[i] = appStore.save(new JSONObject().put("artist", "Shelf Position Fixture")
+                        .put("title", "Shelf Position " + i).put("format", "Vinyl"));
+            }
+            try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+                waitForText(scenario, "Shelf Position 23");
+                java.util.concurrent.atomic.AtomicReference<String> title = new java.util.concurrent.atomic.AtomicReference<>();
+                scenario.onActivity(activity -> {
+                    View root = activity.findViewById(android.R.id.content);
+                    inputField(root).setText("Shelf Position Fixture");
+                    GridView grid = findByClass(root, GridView.class);
+                    grid.setSelectionFromTop(8, 0);
+                });
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                scenario.onActivity(activity -> {
+                    GridView grid = findByClass(activity.findViewById(android.R.id.content), GridView.class);
+                    assertEquals(8, grid.getFirstVisiblePosition());
+                    title.set(((JSONObject) grid.getItemAtPosition(8)).optString("title"));
+                    assertTrue(grid.performItemClick(grid.getChildAt(0), 8, grid.getItemIdAtPosition(8)));
+                });
+                UiAutomation ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+                awaitWindowText(ui, "Bearbeiten", false);
+                shell("input keyevent KEYCODE_BACK");
+                waitForText(scenario, title.get());
+                assertFirstVisible(scenario, title.get());
+                scenario.recreate();
+                waitForText(scenario, title.get());
+                assertFirstVisible(scenario, title.get());
+            }
+        } finally {
+            for (long id : seeded) if (id != 0) appStore.delete(id);
+        }
+    }
+
+    private static void assertFirstVisible(ActivityScenario<MainActivity> scenario, String title) {
+        scenario.onActivity(activity -> {
+            GridView grid = findByClass(activity.findViewById(android.R.id.content), GridView.class);
+            JSONObject first = (JSONObject) grid.getItemAtPosition(grid.getFirstVisiblePosition());
+            assertEquals(title, first.optString("title"));
+        });
+    }
+
+    private static void tapQuickFilter(ActivityScenario<MainActivity> scenario, String name) {
+        scenario.onActivity(activity -> {
+            View button = textView(activity.findViewById(android.R.id.content), name);
+            assertNotNull(button);
+            assertTrue(button.performClick());
+        });
+    }
+
+    private static <T extends View> T findByClass(View view, Class<T> type) {
+        if (type.isInstance(view)) return type.cast(view);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                T match = findByClass(group.getChildAt(i), type);
+                if (match != null) return match;
+            }
+        }
+        return null;
     }
 
     private static void waitForText(ActivityScenario<MainActivity> scenario, String expected) {

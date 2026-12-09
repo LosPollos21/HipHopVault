@@ -304,7 +304,8 @@ public final class MainActivity extends Activity {
         if (id == 0) return;
         for (int i = 0; i < adapter.getCount(); i++) {
             if (adapter.getItemId(i) != id) continue;
-            list.setSelectionFromTop(grid ? i - i % 2 : i, top - list.getPaddingTop());
+            // GridView selection cannot anchor an off-screen row in touch mode.
+            list.smoothScrollToPositionFromTop(grid ? i - i % 2 : i, top - list.getPaddingTop(), 180);
             break;
         }
     }

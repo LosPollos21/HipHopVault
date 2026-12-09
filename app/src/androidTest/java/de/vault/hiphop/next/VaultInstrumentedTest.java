@@ -341,13 +341,13 @@ public final class VaultInstrumentedTest {
                     View root = activity.findViewById(android.R.id.content);
                     inputField(root).setText("Shelf Position Fixture");
                     GridView grid = findByClass(root, GridView.class);
-                    grid.setSelectionFromTop(8, 0);
+                    title.set(((JSONObject) grid.getItemAtPosition(8)).optString("title"));
+                    grid.smoothScrollToPositionFromTop(8, 0, 180);
                 });
-                InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+                assertFirstVisible(scenario, title.get());
                 scenario.onActivity(activity -> {
                     GridView grid = findByClass(activity.findViewById(android.R.id.content), GridView.class);
                     assertEquals(8, grid.getFirstVisiblePosition());
-                    title.set(((JSONObject) grid.getItemAtPosition(8)).optString("title"));
                     assertTrue(grid.performItemClick(grid.getChildAt(0), 8, grid.getItemIdAtPosition(8)));
                 });
                 UiAutomation ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
@@ -365,11 +365,18 @@ public final class VaultInstrumentedTest {
     }
 
     private static void assertFirstVisible(ActivityScenario<MainActivity> scenario, String title) {
-        scenario.onActivity(activity -> {
-            GridView grid = findByClass(activity.findViewById(android.R.id.content), GridView.class);
-            JSONObject first = (JSONObject) grid.getItemAtPosition(grid.getFirstVisiblePosition());
-            assertEquals(title, first.optString("title"));
-        });
+        long deadline = SystemClock.elapsedRealtime() + 8_000;
+        java.util.concurrent.atomic.AtomicReference<String> firstTitle = new java.util.concurrent.atomic.AtomicReference<>();
+        do {
+            scenario.onActivity(activity -> {
+                GridView grid = findByClass(activity.findViewById(android.R.id.content), GridView.class);
+                JSONObject first = (JSONObject) grid.getItemAtPosition(grid.getFirstVisiblePosition());
+                firstTitle.set(first == null ? null : first.optString("title"));
+            });
+            if (title.equals(firstTitle.get())) return;
+            SystemClock.sleep(120);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        assertEquals(title, firstTitle.get());
     }
 
     private static void tapQuickFilter(ActivityScenario<MainActivity> scenario, String name) {
